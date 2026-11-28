@@ -145,6 +145,17 @@ describe('run policy sandbox', () => {
     }
   })
 
+  test('Linux: FERMI_SANDBOX_PROC=bind swaps the fresh /proc mount for a bind of the host /proc', () => {
+    const workdir = tmpdir()
+    const argv = (env) => runPolicy({ workdir, env, platform: 'linux', hasBwrap: () => true }).wrap('/bin/true', [])[1]
+    const fresh = argv({})
+    assert.deepEqual(fresh.slice(fresh.indexOf('/dev') + 1, fresh.indexOf('/dev') + 3), ['--proc', '/proc'])
+    const bound = argv({ FERMI_SANDBOX_PROC: 'bind' })
+    assert.equal(bound.includes('--proc'), false)
+    assert.deepEqual(bound.slice(bound.indexOf('/dev') + 1, bound.indexOf('/dev') + 4), ['--bind', '/proc', '/proc'])
+    assert.equal(bound.includes('--unshare-pid'), true)
+  })
+
   test('Linux: bwrap lets the process write its workdir and HOME, nothing else', { skip: (process.platform !== 'linux' || sandboxBackend() !== 'bwrap') && 'no bwrap' }, () => {
     const workdir = mkdtempSync(join(tmpdir(), 'dmn50-'))
     const home = mkdtempSync(join(tmpdir(), 'dmn50-home-'))
