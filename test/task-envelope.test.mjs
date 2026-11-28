@@ -145,14 +145,15 @@ describe('run policy sandbox', () => {
     }
   })
 
-  test('Linux: FERMI_SANDBOX_PROC=bind swaps the fresh /proc mount for a bind of the host /proc', () => {
+  test('Linux: FERMI_SANDBOX_PROC=bind swaps the fresh /proc mount for a read-only bind of the host /proc', () => {
     const workdir = tmpdir()
     const argv = (env) => runPolicy({ workdir, env, platform: 'linux', hasBwrap: () => true }).wrap('/bin/true', [])[1]
     const fresh = argv({})
     assert.deepEqual(fresh.slice(fresh.indexOf('/dev') + 1, fresh.indexOf('/dev') + 3), ['--proc', '/proc'])
     const bound = argv({ FERMI_SANDBOX_PROC: 'bind' })
     assert.equal(bound.includes('--proc'), false)
-    assert.deepEqual(bound.slice(bound.indexOf('/dev') + 1, bound.indexOf('/dev') + 4), ['--bind', '/proc', '/proc'])
+    assert.deepEqual(bound.slice(bound.indexOf('/dev') + 1, bound.indexOf('/dev') + 4), ['--ro-bind', '/proc', '/proc'])
+    assert.equal(bound.some((x, i) => x === '--bind' && bound[i + 1] === '/proc'), false)
     assert.equal(bound.includes('--unshare-pid'), true)
   })
 
