@@ -82,8 +82,13 @@ export function seatbeltProfile({ root, homes, readable, localPorts }) {
   ].join('\n')
 }
 
-export function bwrapArgs({ root, homes, readable }) {
-  const a = ['--die-with-parent', '--unshare-pid', '--unshare-ipc', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc']
+// bindProc: bind the host /proc read-only instead of mounting a fresh one, for
+// containers that mask /proc (Docker, e.g. Google Colab) where `--proc` fails
+// with EPERM. The pid namespace stays unshared, but the agent can then list the
+// host's processes and read their cmdline and status; it cannot write /proc.
+export function bwrapArgs({ root, homes, readable, bindProc = false }) {
+  const proc = bindProc ? ['--ro-bind', '/proc', '/proc'] : ['--proc', '/proc']
+  const a = ['--die-with-parent', '--unshare-pid', '--unshare-ipc', '--ro-bind', '/', '/', '--dev', '/dev', ...proc]
   for (const h of homes) a.push('--tmpfs', h)
   for (const p of readable) if (existsSync(p)) a.push('--ro-bind', p, p)
   a.push('--bind', root, root)
