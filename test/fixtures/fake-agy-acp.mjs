@@ -7,10 +7,24 @@
 //   429           returns a JSON-RPC RESOURCE_EXHAUSTED / 429 error on session/prompt
 //   slow          emits tool_call, stalls until FAKE_STALL_FILE appears, then finishes
 //   crash         writes to stderr and exits 3
+// Each RPC method and its params is also appended to $FAKE_DIR/acp-calls.log on receipt, so a
+// run that never reaches session/prompt still leaves its calls.
+// session/new and session/set_config_option return `configOptions`, as ACP does. The
+// thought_level values depend on the model: before one is set only the decoy `initial-*` ids
+// are offered. FAKE_ACP_LEVEL changes the option handling:
+//   ids           offers lower-case ids with names that match no level (default: opaque ids, names match)
+//   grouped       offers the levels inside an option group
+//   absent        no thought_level option
+//   no_high       thought_level without High
+//   error         set_config_option thought_level returns an RPC error
+//   ignored       accepts the call, currentValue stays
+//   stateless     accepts the call, returns no configOptions
+//   model_error   set_config_option model returns an RPC error
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const mode = process.env.FAKE_ACP ?? 'success'
+const levelMode = process.env.FAKE_ACP_LEVEL ?? ''
 const ENV_KEYS = [
   'GEMINI_HOME',
   'AGY_ACP_FORCE_FILE_STORAGE',
@@ -47,6 +61,21 @@ const flushRecord = () => {
   }
 }
 
+const current = { mode: 'default', model: 'initial-model', thought_level: 'initial-none' }
+const configOptions = () => {
+  const names = ['None', 'Low', 'Medium', 'High', 'Extra', 'Max'].filter((n) => levelMode !== 'no_high' || n !== 'High')
+  let levels = names.map((name, i) => {
+    if (current.model === 'initial-model') return { value: `initial-${name.toLowerCase()}`, name }
+    return levelMode === 'ids' ? { value: name.toLowerCase(), name: `Level ${i}` } : { value: `tl-${name.toUpperCase()}`, name }
+  })
+  if (levelMode === 'grouped') levels = [{ group: 'all', name: 'All', options: levels }]
+  return [
+    { id: 'mode', type: 'select', currentValue: current.mode, options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Auto' }] },
+    { id: 'model', type: 'select', currentValue: current.model, options: [] },
+    ...(levelMode === 'absent' ? [] : [{ id: 'thought_level', type: 'select', currentValue: current.thought_level, options: levels }]),
+  ]
+}
+
 let pendingPerm = null
 let buf = ''
 
@@ -61,6 +90,7 @@ async function handle(msg) {
     return
   }
   record.calls.push({ method: msg.method, params: msg.params })
+  if (process.env.FAKE_DIR) appendFileSync(join(process.env.FAKE_DIR, 'acp-calls.log'), JSON.stringify({ method: msg.method, params: msg.params }) + '\n')
   if (msg.method === 'initialize') {
     return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
   }
@@ -73,10 +103,19 @@ async function handle(msg) {
     return send({ jsonrpc: '2.0', id: msg.id, result: {} })
   }
   if (msg.method === 'session/new') {
-    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-fake-1' } })
+    return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-fake-1', configOptions: configOptions() } })
   }
-  if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+  if (msg.method === 'session/set_mode') {
     return send({ jsonrpc: '2.0', id: msg.id, result: {} })
+  }
+  if (msg.method === 'session/set_config_option') {
+    const { configId, value } = msg.params
+    const isLevel = configId === 'thought_level'
+    if ((levelMode === 'error' && isLevel) || (levelMode === 'model_error' && configId === 'model')) {
+      return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid params', data: `rejected ${configId} ${value}` } })
+    }
+    if (!(levelMode === 'ignored' && isLevel)) current[configId] = value
+    return send({ jsonrpc: '2.0', id: msg.id, result: levelMode === 'stateless' && isLevel ? {} : { configOptions: configOptions() } })
   }
   if (msg.method === 'session/prompt') {
     if (mode === '429') {

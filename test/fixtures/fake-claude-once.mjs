@@ -13,7 +13,7 @@
 import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const ENV_KEYS = ['IS_SANDBOX', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL']
+const ENV_KEYS = ['IS_SANDBOX', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_EFFORT_LEVEL']
 const mode = process.env.FAKE_ONCE ?? 'success'
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n')
 
