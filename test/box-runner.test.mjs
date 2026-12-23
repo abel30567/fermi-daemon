@@ -669,8 +669,9 @@ describe('DMN-71: launch effort on the claude route, refusals and the poll contr
       env: { PATH: process.env.PATH, HOME: home, WORKDIR: join(home, 'work'), FERMI_URL: `http://127.0.0.1:${server.address().port}`, FERMI_BOX_TOKEN: 'box-token', POLL_MS: '20' },
       stdio: 'ignore',
     })
-    assert.equal(await new Promise((r) => child.on('exit', r)), 0)
+    const code = await new Promise((r) => child.on('exit', r))
     server.close()
+    assert.equal(code, 0)
     assert.deepEqual(polls, Array(3).fill({ lease_minutes: 60, supports: ['effort'] }))
   })
 })
