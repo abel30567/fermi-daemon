@@ -16,7 +16,7 @@ const FAKE = join(ROOT, 'test/fixtures/fake-claude-once.mjs')
 // Runs box-runner for one task; resolves with the gateway calls, the fake
 // harness's spawn records and the runner's output once the runner exits.
 // A `slow` harness stalls until the gateway gets a stuck note.
-async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup } = {}) {
+async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup, resumed } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-')))
   const work = join(home, 'work')
   mkdirSync(work)
@@ -38,7 +38,7 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
       if (req.url === '/box/inference-auth') return reply({ ok: true, secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'tok', CPA_API_KEY: 'cpa', AGY_ACP_TOKEN: JSON.stringify({ token: { refresh_token: 'fake-agy-refresh' }, auth_method: 'oauth-personal' }) }, versions: { AGY_ACP_TOKEN: 7, CPA_AUTH_CODEX: 3 } })
       if (req.url === '/box/inference-auth/update') return reply({ ok: true, updated: Object.keys(calls.at(-1).body.secrets ?? {}), versions: { AGY_ACP_TOKEN: 8 } })
       if (req.url === '/box/poll')
-        return reply(polls++ ? {} : { task: { id: 't1', payload: JSON.stringify(payload), ...(envelope && { envelope }) } })
+        return reply(polls++ ? {} : { ...(resumed && { resumed }), task: { id: 't1', payload: JSON.stringify(payload), ...(envelope && { envelope }) } })
       reply({ ok: true })
     })
   })
@@ -432,7 +432,9 @@ describe('antigravity headless ACP route', () => {
       })
       const acpLog = join(r.home, 'acp.log')
       const acpRuns = existsSync(acpLog) ? readFileSync(acpLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []
-      return { ...r, acpRuns }
+      const callsLog = join(r.home, 'acp-calls.log')
+      const acpCalls = existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []
+      return { ...r, acpRuns, acpCalls }
     } finally {
       rmSync(binDir, { recursive: true, force: true })
     }
@@ -536,6 +538,140 @@ describe('antigravity headless ACP route', () => {
     assert.equal(r.code, 0, r.out)
     assert.equal(r.completes[0].status, 'failed', r.out)
     assert.equal(r.completes[0].result, 'harness exited 3: boom: acp crashed\n')
+  })
+
+  describe('DMN-71: launch effort → thought_level', () => {
+    const withEffort = (effort, level, extra = {}) =>
+      runAgyBox({ payload: { prompt: 'hi', proof_contract: 'free text', effort, ...extra }, env: level ? { FAKE_ACP_LEVEL: level } : {} })
+    const steps = (r) => r.acpCalls.map((c) => (c.method === 'session/set_config_option' ? `${c.params.configId}=${c.params.value}` : c.method))
+    const HANDSHAKE = ['initialize', 'authenticate', 'session/new', 'mode=auto', 'model=gemini-4-neon']
+
+    test('sets the id the session offers for that level, after the model and before the prompt; the note has the reported value', async () => {
+      const r = await withEffort('high')
+      assert.deepEqual(steps(r), [...HANDSHAKE, 'thought_level=tl-HIGH', 'session/prompt'], r.out)
+      assert.equal(r.completes[0].status, 'done', r.out)
+      assert.deepEqual(effortNotes(r), ['effort=tl-HIGH, set with antigravity thought_level'])
+      assert.equal(r.out.split('\n').filter((l) => l.includes('effort=')).length, 1, r.out)
+    })
+
+    test('matches option ids and grouped options too', async () => {
+      const ids = await withEffort('medium', 'ids')
+      assert.deepEqual(steps(ids), [...HANDSHAKE, 'thought_level=medium', 'session/prompt'], ids.out)
+      const grouped = await withEffort('low', 'grouped')
+      assert.deepEqual(steps(grouped), [...HANDSHAKE, 'thought_level=tl-LOW', 'session/prompt'], grouped.out)
+    })
+
+    test('the corrective rerun sets the level again, with one note', async () => {
+      const r = await withEffort('high', '', { proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) })
+      const once = [...HANDSHAKE, 'thought_level=tl-HIGH', 'session/prompt']
+      assert.deepEqual(steps(r), [...once, ...once], r.out)
+      assert.equal(effortNotes(r).length, 1, r.notes.join('\n'))
+    })
+
+    for (const [name, level, sent, reason] of [
+      ['thought_level is not offered', 'absent', [], /the session does not offer thought_level/],
+      ['the level is not offered', 'no_high', [], /thought_level offers only: tl-NONE, tl-LOW, tl-MEDIUM, tl-EXTRA, tl-MAX/],
+      ['the call errors', 'error', ['thought_level=tl-HIGH'], /setting thought_level tl-HIGH failed: Invalid params: rejected thought_level tl-HIGH/],
+      ['the session keeps another level', 'ignored', ['thought_level=tl-HIGH'], /the session reports thought_level initial-none after setting tl-HIGH/],
+      ['the session does not confirm the level', 'stateless', ['thought_level=tl-HIGH'], /the session reports thought_level unknown after setting tl-HIGH/],
+      ['the model cannot be set', 'model_error', [], /setting model gemini-4-neon failed: Invalid params: rejected model gemini-4-neon/],
+    ]) {
+      test(`${name} → failed with the reason, no prompt, no effort note`, async () => {
+        const r = await withEffort('high', level)
+        assert.equal(r.code, 0, r.out)
+        assert.deepEqual(steps(r), [...HANDSHAKE, ...sent], r.out)
+        assert.equal(r.completes.length, 1, r.out)
+        assert.equal(r.completes[0].status, 'failed')
+        assert.match(r.completes[0].result, /^harness unknown_error: effort high not applied: /)
+        assert.match(r.completes[0].result, reason)
+        assert.deepEqual(effortNotes(r), [])
+      })
+    }
+
+    test('without effort: no thought_level call or note, and a model error is still only logged', async () => {
+      const r = await withEffort(undefined, 'model_error')
+      assert.deepEqual(steps(r), [...HANDSHAKE, 'session/prompt'], r.out)
+      assert.equal(r.completes[0].status, 'done', r.out)
+      assert.match(r.out, /antigravity set model failed: Invalid params\n/)
+      assert.deepEqual(effortNotes(r), [])
+    })
+  })
+})
+
+const effortNotes = (r) => r.notes.filter((n) => /effort/i.test(n))
+
+describe('DMN-71: launch effort on the claude route, refusals and the poll contract', () => {
+  const BASE_ARGV = (r) => ['-p', '--dangerously-skip-permissions', '--output-format', 'stream-json', '--verbose', '--mcp-config', join(r.work, '.mcp.json'), '--strict-mcp-config']
+  const payload = (extra) => ({ prompt: 'do it', proof_contract: 'free text', ...extra })
+  const FAILS_PROOF = JSON.stringify({ kind: 'test', cmd: 'false' })
+
+  test('--effort on the first start and the corrective rerun, CLAUDE_CODE_EFFORT_LEVEL dropped, one log line and one note', async () => {
+    const r = await runBox({ payload: payload({ effort: 'medium', model: 'claude-opus-5-6', proof_contract: FAILS_PROOF }), env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' } })
+    assert.equal(r.spawns.length, 2, r.out)
+    for (const s of r.spawns) {
+      assert.deepEqual(s.argv, [...BASE_ARGV(r), '--effort', 'medium'])
+      assert.deepEqual(s.env, { IS_SANDBOX: '1', CLAUDE_CODE_OAUTH_TOKEN: 'tok', ANTHROPIC_MODEL: 'claude-opus-5-6' })
+    }
+    assert.deepEqual(effortNotes(r), ['effort=medium, set with claude --effort'])
+    assert.equal(r.out.split('\n').filter((l) => l.includes('effort=')).length, 1, r.out)
+  })
+
+  test('--effort together with --resume', async () => {
+    const r = await runBox({
+      resumed: true,
+      payload: payload({ effort: 'high' }),
+      env: { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' },
+      setup: (work) => writeFileSync(join(work, '.fermi-claude-session'), 'sess-abc12345\n'),
+    })
+    assert.equal(r.spawns.length, 1, r.out)
+    assert.deepEqual(r.spawns[0].argv, [...BASE_ARGV(r), '--resume', 'sess-abc12345', '--effort', 'high'])
+  })
+
+  test('without effort: argv as before, an inherited CLAUDE_CODE_EFFORT_LEVEL stays, no note', async () => {
+    const r = await runBox({ payload: payload({ model: 'claude-opus-5-6' }), env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' } })
+    assert.deepEqual(r.spawns[0].argv, BASE_ARGV(r))
+    assert.deepEqual(r.spawns[0].env, { IS_SANDBOX: '1', CLAUDE_CODE_OAUTH_TOKEN: 'tok', ANTHROPIC_MODEL: 'claude-opus-5-6', CLAUDE_CODE_EFFORT_LEVEL: 'max' })
+    assert.deepEqual(effortNotes(r), [])
+  })
+
+  const refused = async (effort, result, env = {}) => {
+    const r = await runBox({ payload: payload({ effort }), env })
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.spawns.length, 0, r.out)
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'failed', result, inference_cost_usd: 0 }])
+    assert.deepEqual(effortNotes(r), [])
+  }
+
+  test('a payload effort that is not one of the three levels is refused before the harness starts', async () => {
+    for (const bad of ['max', 'xhigh', 'High', '', 2, null, ['low']])
+      await refused(bad, `refused: invalid effort ${JSON.stringify(bad)}: must be one of low, medium, high`)
+  })
+
+  test('codex and grok refuse a task with an effort', async () => {
+    for (const ROUTE of ['codex', 'grok'])
+      await refused('low', `refused: effort is not supported on route ${ROUTE}`, { ROUTE, CPA_DIR: join(tmpdir(), 'dmn71-cpa'), CPA_BIN: '/usr/bin/true' })
+  })
+
+  test('every poll declares supports: ["effort"]', async () => {
+    // No task on the first polls: `control` stops the runner on the third.
+    const polls = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (req.url === '/box/poll') polls.push(JSON.parse(body))
+        res.end(JSON.stringify(req.url === '/box/inference-auth' ? { ok: true, secrets: {} } : { ok: true, ...(polls.length === 3 && { control: [{ type: 'stop' }] }) }))
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn71-')))
+    const child = spawn(process.execPath, [join(ROOT, 'box-runner.mjs')], {
+      env: { PATH: process.env.PATH, HOME: home, WORKDIR: join(home, 'work'), FERMI_URL: `http://127.0.0.1:${server.address().port}`, FERMI_BOX_TOKEN: 'box-token', POLL_MS: '20' },
+      stdio: 'ignore',
+    })
+    assert.equal(await new Promise((r) => child.on('exit', r)), 0)
+    server.close()
+    assert.deepEqual(polls, Array(3).fill({ lease_minutes: 60, supports: ['effort'] }))
   })
 })
 

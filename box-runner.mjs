@@ -319,6 +319,7 @@ function harnessEnv() {
 	}
 	if (ROUTE === 'claude') {
 		if (inference.claudeToken) env.CLAUDE_CODE_OAUTH_TOKEN = inference.claudeToken
+		if (missionEffort) delete env.CLAUDE_CODE_EFFORT_LEVEL // it overrides --effort
 		// Model selection: per-mission `model` override > box CLAUDE_MODEL default >
 		// Claude Code's own subscription default. Opus by default (workers get the
 		// strong model); a mission can opt DOWN to sonnet for cheap high-fan-out.
@@ -364,7 +365,29 @@ function harnessEnv() {
 let child = null
 let stopping = false
 let missionModel = null // per-mission model override from the task payload
+let missionEffort = null // per-mission effort level from the task payload
+let effortReported = false // reruns apply the same level: one note is enough
 let policy = null // the OS sandbox the harness runs in (runPolicy), set per task
+
+// The `effort` contract with the worker (fermi-mcp#104), declared on every poll.
+const EFFORT_LEVELS = ['low', 'medium', 'high']
+const EFFORT_ROUTES = ['claude', 'antigravity']
+
+/** Why this box must not run a payload with this `effort`, or null (absent = none). */
+function effortRefusal(effort) {
+	if (effort === undefined) return null
+	if (!EFFORT_LEVELS.includes(effort)) return `invalid effort ${JSON.stringify(effort)}: must be one of ${EFFORT_LEVELS.join(', ')}`
+	if (!EFFORT_ROUTES.includes(ROUTE)) return `effort is not supported on route ${ROUTE}`
+	return null
+}
+
+async function reportEffort(level, how) {
+	if (effortReported) return
+	effortReported = true
+	const note = `effort=${level}, set with ${how}`
+	log(note)
+	await api('/box/report', { note }).catch(() => {})
+}
 
 // The harness reaches Fermi MCP tools through the box-token-authenticated
 // /box/mcp endpoint — no interactive OAuth, which a headless box cannot do.
@@ -400,6 +423,20 @@ function acpErrorStatus(text) {
 	if (m) return Number(m[1])
 	if (/unavailable|overloaded/i.test(text)) return 503
 	return null
+}
+
+function acpErrorDetail(e) {
+	return [
+		typeof e?.message === 'string' ? e.message : String(e),
+		e?.data != null ? (typeof e.data === 'string' ? e.data : JSON.stringify(e.data)) : '',
+	]
+		.filter(Boolean)
+		.join(': ')
+}
+
+/** The `thought_level` entry of an ACP `configOptions` list. */
+function thoughtLevelOption(configOptions) {
+	return Array.isArray(configOptions) ? configOptions.find((o) => o?.id === 'thought_level') : undefined
 }
 
 // Drives the native Antigravity CLI (`antigravity acp`, v1.5.14+) headlessly
@@ -650,12 +687,38 @@ function runAntigravityAcp(prompt) {
 				})
 				const sessionId = sess?.sessionId
 				if (!sessionId) throw new Error('session/new returned no sessionId')
-				await rpc('session/set_config_option', { sessionId, configId: 'mode', value: 'auto' }).catch(() => {})
+				let configOptions = sess.configOptions
+				const setOption = async (configId, value) => {
+					const res = await rpc('session/set_config_option', { sessionId, configId, value })
+					configOptions = res?.configOptions ?? configOptions
+					return res
+				}
+				await setOption('mode', 'auto').catch(() => {})
 				const model = missionModel ?? cfg.ANTIGRAVITY_MODEL
 				if (model) {
-					await rpc('session/set_config_option', { sessionId, configId: 'model', value: model }).catch((e) =>
-						log('antigravity set model failed:', String(e?.message ?? e)),
-					)
+					await setOption('model', model).catch((e) => {
+						if (missionEffort) throw new Error(`effort ${missionEffort} not applied: setting model ${model} failed: ${acpErrorDetail(e)}`)
+						log('antigravity set model failed:', String(e?.message ?? e))
+					})
+				}
+				// `agy acp` has no --effort flag. The level is a session option whose
+				// values depend on the model, so it is matched against what the session
+				// offers now. No prompt is sent unless the session confirms the level.
+				if (missionEffort) {
+					const fail = (why) => {
+						throw new Error(`effort ${missionEffort} not applied: ${why}`)
+					}
+					const option = thoughtLevelOption(configOptions)
+					if (!option) fail('the session does not offer thought_level')
+					// ACP select options are flat or grouped, and carry their id in `value`.
+					const offered = (option.options ?? []).flatMap((o) => o?.options ?? [o]).map((o) => ({ id: o?.value ?? o?.id, name: o?.name }))
+					const matches = (s) => String(s ?? '').trim().toLowerCase() === missionEffort
+					const level = offered.find((o) => matches(o.id)) ?? offered.find((o) => matches(o.name))
+					if (level?.id == null) fail(`thought_level offers only: ${offered.map((o) => o.id).join(', ') || 'nothing'}`)
+					const res = await setOption('thought_level', level.id).catch((e) => fail(`setting thought_level ${level.id} failed: ${acpErrorDetail(e)}`))
+					const current = thoughtLevelOption(res?.configOptions)?.currentValue
+					if (current !== level.id) fail(`the session reports thought_level ${current ?? 'unknown'} after setting ${level.id}`)
+					await reportEffort(current, 'antigravity thought_level')
 				}
 				const promptRes = await rpc('session/prompt', {
 					sessionId,
@@ -676,12 +739,7 @@ function runAntigravityAcp(prompt) {
 				finishSuccess(stopReason)
 			} catch (e) {
 				if (settled) return
-				const detail = [
-					typeof e?.message === 'string' ? e.message : String(e),
-					e?.data != null ? (typeof e.data === 'string' ? e.data : JSON.stringify(e.data)) : '',
-				]
-					.filter(Boolean)
-					.join(': ')
+				const detail = acpErrorDetail(e)
 				finish({
 					code: 1,
 					resultEvent: {
@@ -712,6 +770,7 @@ function runHarness(prompt, resumeSessionId = null) {
 			'--strict-mcp-config',
 		]
 		if (resumeSessionId) args.push('--resume', resumeSessionId)
+		if (missionEffort) args.push('--effort', missionEffort)
 		const env = harnessEnv()
 		// The default TMPDIR is outside the sandbox's write dirs.
 		if (policy.sandboxed) mkdirSync((env.TMPDIR = join(env.HOME, '.tmp')), { recursive: true })
@@ -1065,7 +1124,7 @@ async function main() {
 	for (;;) {
 		let poll
 		try {
-			poll = await api('/box/poll', { lease_minutes: 60 })
+			poll = await api('/box/poll', { lease_minutes: 60, supports: ['effort'] })
 		} catch (e) {
 			if (String(e.message) === 'revoked') powerOff()
 			log('poll failed:', String(e))
@@ -1125,7 +1184,10 @@ async function main() {
 				await api('/box/report', { note: policy.banner }).catch(() => {})
 			}
 			const payload = JSON.parse(poll.task.payload)
+			const badEffort = effortRefusal(payload.effort)
+			if (badEffort) await refuse(badEffort)
 			missionModel = payload.model || null
+			missionEffort = payload.effort ?? null
 			const followups = pendingFollowups.splice(0)
 			const resumed = poll.resumed === true && !ranTask
 			ranTask = true
@@ -1163,6 +1225,8 @@ async function main() {
 			await api('/box/report', { note: `leased ${sessions.length}: ${sessions.map((s) => s.name).join(',') || 'none'}; helper=${sessions.length ? existsSync(join(WORKDIR, 'fermi-browser')) : 'n/a'}; spawning` }).catch(() => {})
 			log(`running task ${poll.task.id}${sessions.length ? ` (${sessions.length} session(s) leased)` : ''}`)
 			const resumeSid = resumed && ROUTE === 'claude' ? readSavedSessionId() : null
+			// antigravity reports the level its session confirms (runAntigravityAcp).
+			if (missionEffort && ROUTE === 'claude') await reportEffort(missionEffort, 'claude --effort')
 			let { code, resultEvent, err } = await runHarness(buildPrompt(payload, followups, sessions, resumed), resumeSid)
 			// One corrective rerun when the harness claims success but the proof
 			// contract mechanically fails locally — honest agents self-correct
