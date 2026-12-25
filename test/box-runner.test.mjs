@@ -1803,8 +1803,8 @@ fs.writeFileSync('${RESULT}', 'original file')`
 const prompt = fs.readFileSync(0, 'utf8')
 log({ prompt })
 const notice = prompt.includes('TIME LIMIT NOTICE')
-if (notice) { ${onNotice} }
 const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: original answer' })
+if (notice) { ${onNotice} }
 out({ type: 'system', subtype: 'init', session_id: 'session-151' })
 if (!notice) {
   ${RESULT_IN}
@@ -1903,7 +1903,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     assert.equal(r.completes[0].result, 'notice answer')
   })
 
-  // Still alive 10 s after its successful result. The notice is due 2 s after the start, the stop 20 s later.
+  // Still alive 10 s after its successful result. The notice is due 6 s after the start, the stop 20 s later.
   describe('a harness that waits after its successful result', { concurrency: true }, () => {
     const waiting = async (env, p = payload) => {
       let resultAt
@@ -1912,7 +1912,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         if (c.body.note?.startsWith('leased')) resultAt = Date.now() // the harness starts right after this
         if (NOTE.test(c.body.note)) noticeAt = Date.now()
       }
-      const r = await run({ ...limitIn(39_000, { LIMIT_NOTICE_MS: '20000', ...env }), payload: p, setup: withWork(0).setup, onCall })
+      const r = await run({ ...limitIn(43_000, { LIMIT_NOTICE_MS: '20000', ...env }), payload: p, setup: withWork(0).setup, onCall })
       assert.equal(notices(r).length, 1, r.out)
       assert.ok(noticeAt - resultAt >= 10_000 && noticeAt - resultAt < 15_000, `notice after ${noticeAt - resultAt} ms`)
       return r
@@ -1943,12 +1943,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
       assert.match(r.calls.find((c) => c.artifact === 'unpushed-work.patch').body, /\+open work/)
       assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, file)
     }
+    // As claude 2.1.332 resumes a session whose background shell was ended.
+    const INIT = `out({ type: 'system', subtype: 'init', session_id: 'session-151' })`
+    const RESUMED = `${INIT}; out({ type: 'result', subtype: 'success', is_error: false, result: '' }); ${INIT}`
     const API_ERROR = `out({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 429' }] } }); out({ type: 'result', is_error: true, api_error_status: 429, result: 'API Error: 429' }); process.exit(1)`
 
     for (const [what, env, p] of [
       ['claude, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; process.exit(1)` }) })],
       ['claude, exit 0 without a result', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; process.exit(0)` }) })],
-      ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; out({ type: 'system', subtype: 'init', session_id: 'session-151' }); ${API_ERROR}` }) })],
+      ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; ${RESUMED}; ${API_ERROR}` }) })],
       ['claude, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: SPOIL }) })],
       ['claude, no repo, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: SPOIL }) }), { prompt: 'do it', proof_contract }],
       ['antigravity, exit 1', () => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late, onCancel: ANSWER_CANCEL, after: 'result()', onNotice: `${SPOIL}; process.exit(1)` }) })],
@@ -1966,6 +1969,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     for (const [what, env, result] of [
       ['claude, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: WORK }) }), LIMIT],
       ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${WORK}; ${API_ERROR}` }) }), /^harness api_error 429: /],
+      ['claude, woken after its answer, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `fs.writeFileSync('${RESULT}', 'half'); result(); ${INIT}; process.exit(1)` }) }), /^harness exited 1/],
       ['antigravity, stopped at the limit', () => acpEnv(ACP_WORK), LIMIT],
     ])
       test(`${what}: a notice turn that worked on and then failed makes the run failed, its work saved`, async () => {

@@ -1023,7 +1023,6 @@ function runHarness(prompt, resumeSessionId = null) {
 		let stuckNoted = false
 		let sessionSaved = false
 		let resultAt = 0 // when the last successful result came, 0 if the turn worked on after it
-		let inits = 0
 		let notice = null // { text, sessionId } once this turn is stopped to give it a notice
 		let finished = false
 
@@ -1046,13 +1045,14 @@ function runHarness(prompt, resumeSessionId = null) {
 					if (ev.type === 'assistant' || ev.type === 'user') turns++
 					const tool = ev.message?.content?.find?.((c) => c.type === 'tool_use')?.name
 					if (tool) lastTool = tool
-					// Work: a message (the CLI words an API error as a `<synthetic>` one), or an `init`
-					// after the one each process starts with. Other system events are bookkeeping,
-					// e.g. of the background shells ended at the exit.
-					if ((ev.type === 'assistant' && ev.message?.model !== '<synthetic>') || ev.type === 'user' || (ev.subtype === 'init' && inits++)) {
-						resultAt = 0
+					// A turn that works on after a result starts with `init`; other system events
+					// are bookkeeping, e.g. of the background shells ended at the exit.
+					if (ev.type === 'assistant' || ev.type === 'user' || ev.subtype === 'init') resultAt = 0
+					// No work: an API error, which the CLI words as a `<synthetic>` message, and an `init`
+					// before this process gave an answer. A resumed session with ended background shells
+					// starts with `init`, an empty result and `init` again.
+					if ((ev.type === 'assistant' && ev.message?.model !== '<synthetic>') || ev.type === 'user' || (ev.subtype === 'init' && resultEvent && resultEvent === answer))
 						worked = true
-					}
 					if (ev.type === 'result') {
 						noteResult(ev)
 						resultEvent = ev
