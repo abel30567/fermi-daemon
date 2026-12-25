@@ -57,9 +57,13 @@ export const guardHarness = (adapter) => ({
   startSession: (o = {}) => (assertFakeHarness(o.bin || DEFAULT_BIN[adapter.name](process.env)), adapter.startSession(o)),
 })
 
+// The records in a turns.log's text. The fake harness may still be writing it: text after the
+// last newline is a half-written line and is left out; a complete line that is not JSON throws.
+export const parseRecords = (text) => text.split('\n').slice(0, -1).map((l) => JSON.parse(l))
+
 // `env` adds/overrides worker env vars; `dotenv` is extra ~/fermi-daemon/.env lines; `prompt` is prompts/drain.md, `overlay` (if set) prompts/local.json; `setup(daemon)` runs (awaited) before the worker starts; `act({ log, home, narrations, pid })` runs
 // alongside the worker (log() is its output so far). Returns the fake harness's records and
-// the worker's runs/ files.
+// the worker's runs/ files. If `act` rejects, so does runWorker, after stopping the worker.
 export async function runWorker({ result, errors, claim, durationMs, pending = 1, env = {}, dotenv = '', act, prompt = 'test prompt\n', overlay, setup, worker = join(ROOT, 'warm-worker.mjs') }) {
   const home = mkdtempSync(join(tmpdir(), 'dmn2-'))
   const daemon = join(home, 'fermi-daemon')
@@ -113,14 +117,16 @@ export async function runWorker({ result, errors, claim, durationMs, pending = 1
   let log = ''
   child.stdout.on('data', (d) => (log += d))
   child.stderr.on('data', (d) => (log += d))
-  await Promise.all([new Promise((r) => setTimeout(r, durationMs)), act?.({ log: () => log, home, narrations, pid: child.pid })])
-  child.kill('SIGTERM')
-  await exited
-  server.close()
+  try {
+    await Promise.all([new Promise((r) => setTimeout(r, durationMs)), act?.({ log: () => log, home, narrations, pid: child.pid })])
+  } finally {
+    // A worker or server left running keeps the test process alive forever.
+    child.kill('SIGTERM')
+    await exited
+    server.close()
+  }
   const turnsLog = join(home, 'turns.log')
-  const events = existsSync(turnsLog)
-    ? readFileSync(turnsLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
-    : []
+  const events = existsSync(turnsLog) ? parseRecords(readFileSync(turnsLog, 'utf8')) : []
   const runs = Object.fromEntries(readdirSync(join(daemon, 'runs')).map((f) => [f, readFileSync(join(daemon, 'runs', f), 'utf8')]))
   rmSync(home, { recursive: true, force: true })
   return { events, drains: events.filter((e) => e.drain), narrations, log, runs }
