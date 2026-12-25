@@ -1705,7 +1705,7 @@ const fs = require('node:fs')
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
 const log = (o) => fs.appendFileSync(process.env.FAKE_DIR + '/turns.log', JSON.stringify(o) + '\\n')
 const writeResult = () => (fs.mkdirSync('artifacts', { recursive: true }), fs.writeFileSync('${RESULT}', 'done: a, open: b'))
-setInterval(() => {}, 1000)
+setTimeout(() => process.exit(3), 30_000) // without a notice or a stop the test fails, not hangs
 ${code}`)
     chmodSync(bin, 0o755)
     return bin
