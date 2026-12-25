@@ -142,7 +142,9 @@ squashed into one. A clone with nothing unpushed adds no artifact.
   the remote already has it. A commit message with one is replaced: the commits are
   squashed. Remote URLs are never written or logged, and a token in one counts as a
   secret. A secret inside a compressed or encoded file is not detected. The result
-  counts the files left out.
+  counts the files left out. If such a file cannot be left out, the patch is not
+  written or uploaded, and the result says so. A symlink in `WORKDIR` to a clone
+  outside it is not followed.
 - Size: patches keep to the 10 MB upload cap, commits first. Files over 10 MB are
   left out whatever the size of their diff, then the largest until the patch fits;
   the result counts them.

@@ -1245,12 +1245,13 @@ function extractResult(resultEvent) {
 	return (line ? line[1] : String(text)).slice(0, 2000)
 }
 
-/** Upload one file of WORKDIR/artifacts/ (10MB cap). → true if the gateway took it. */
-async function uploadArtifact(name, until = Infinity) {
+/** Upload one file of WORKDIR/artifacts/ (10MB cap), or `body` under its name. → true if
+ *  the gateway took it. */
+async function uploadArtifact(name, until = Infinity, body = null) {
 	const path = join(WORKDIR, 'artifacts', name)
 	try {
-		const st = statSync(path)
-		if (!st.isFile() || st.size === 0 || st.size > UPLOAD_MAX_BYTES) return false
+		const st = body ? { size: body.length } : statSync(path)
+		if ((!body && !st.isFile()) || st.size === 0 || st.size > UPLOAD_MAX_BYTES) return false
 		const res = await fetch(`${FERMI_URL}/box/artifact`, {
 			method: 'POST',
 			headers: {
@@ -1258,7 +1259,7 @@ async function uploadArtifact(name, until = Infinity) {
 				'x-artifact-name': name,
 				'content-length': String(st.size),
 			},
-			body: readFileSync(path),
+			body: body ?? readFileSync(path),
 			...(until !== Infinity && { signal: AbortSignal.timeout(Math.max(1, Math.floor(until - Date.now()))) }),
 		})
 		log(`artifact ${name}: ${res.status}`)
@@ -1318,6 +1319,20 @@ const saveError = (why) => Object.assign(new Error(why), { safe: true })
 const saveReason = (e) => (e?.safe ? e.message : e?.code === 'ENOSPC' ? 'disk full' : 'unexpected error')
 const utf8 = (latin1) => Buffer.from(latin1, 'latin1').toString('utf8')
 
+/** Pathspecs that leave out `paths` (latin1, one char per byte). A path that is not UTF-8
+ *  cannot be an argument of a process Node starts: it goes to git's stdin, one per line. */
+function excluding(paths) {
+	const args = []
+	let input = ''
+	for (const p of paths) {
+		const text = utf8(p)
+		if (Buffer.from(text, 'utf8').toString('latin1') === p) args.push(`:(exclude,top,literal)${text}`)
+		else if (/[\r\n]/.test(p)) throw saveError('files could not be left out')
+		else input += `:(exclude,top,literal)${p}\n`
+	}
+	return { args, input }
+}
+
 /** Run git in `dir`, in the harness's OS sandbox: the agent controls that repository's
  *  config, and filters set there would otherwise run outside it. Output is latin1, so
  *  one char is one byte. stderr is dropped: it can quote a remote URL with a token. */
@@ -1348,7 +1363,7 @@ function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, 
 			(e, stdout) => {
 				clearTimeout(timer)
 				if (!e || okCodes.includes(e.code)) return resolvePromise(stdout)
-				reject(saveError(e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too large' : `git ${args[0]} failed`))
+				reject(Object.assign(saveError(e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too large' : `git ${args[0]} failed`), { code: e.code }))
 			},
 		)
 		// Not execFile's own timeout: that waits for every process that holds the pipes.
@@ -1361,12 +1376,14 @@ function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, 
 	})
 }
 
-/** The clones in WORKDIR: itself, or its direct children (linked worktrees too). */
+/** The clones in WORKDIR: itself, or its direct children (linked worktrees too). A symlink
+ *  to a clone outside WORKDIR is not followed. */
 function findRepos() {
 	const has = (p) => existsSync(join(p, '.git'))
 	if (has(WORKDIR)) return [WORKDIR]
 	try {
-		return readdirSync(WORKDIR).map((d) => join(WORKDIR, d)).filter(has)
+		const root = join(realpathSync(WORKDIR), '/')
+		return readdirSync(WORKDIR).map((d) => join(WORKDIR, d)).filter((p) => has(p) && realpathSync(p).startsWith(root))
 	} catch {
 		return []
 	}
@@ -1415,7 +1432,7 @@ function patchSections(patch) {
 		if (line.startsWith('diff --git ')) {
 			// Renames are off, so the line is `a/P b/P` with the same P (or both quoted).
 			const names = line.slice(11)
-			cur = { path: utf8(unquotePath(names.slice(0, (names.length - 1) / 2)).slice(2)), size: 0, lines: [], blobs: [], binary: false }
+			cur = { path: unquotePath(names.slice(0, (names.length - 1) / 2)).slice(2), size: 0, lines: [], blobs: [], binary: false }
 			sections.push(cur)
 		} else if (/^From [0-9a-f]{40} Mon Sep 17 00:00:00 2001$/.test(line)) cur = null
 		if (!cur) {
@@ -1478,7 +1495,8 @@ async function patchBase(repo, tip, commits) {
 	return { base: best.base, linear: false }
 }
 
-/** The files `range` changes: path → { largest, total } size of their old and new versions. */
+/** The files `range` changes: path → { largest, total } size of their old and new versions.
+ *  Paths stay latin1 here and below, so that no byte of a name is lost. */
 async function changedFiles(repo, range) {
 	const raw = await repo.git(['log', '--format=', '--raw', '-z', '--no-abbrev', '--no-renames', ...range, '--'])
 	const changes = [...raw.matchAll(/:\d{6} \d{6} ([0-9a-f]{40}) ([0-9a-f]{40}) [A-Z]\0([^\0]+)/g)]
@@ -1486,8 +1504,8 @@ async function changedFiles(repo, range) {
 	const files = new Map()
 	changes.forEach((m, i) => {
 		const two = [sizes[2 * i], sizes[2 * i + 1]].map((n) => Number(n) || 0) // no number: no such version
-		const f = files.get(utf8(m[3])) ?? { largest: 0, total: 0 }
-		files.set(utf8(m[3]), { largest: Math.max(f.largest, ...two), total: f.total + two[0] + two[1] })
+		const f = files.get(m[3]) ?? { largest: 0, total: 0 }
+		files.set(m[3], { largest: Math.max(f.largest, ...two), total: f.total + two[0] + two[1] })
 	})
 	return files
 }
@@ -1507,6 +1525,16 @@ async function readBinaries(repo, sections) {
 	}
 }
 
+const hasSecret = (repo, s) => SECRET_SHAPE.test(s) || repo.secrets.some((x) => s.includes(x))
+
+/** The last check, on the finished text: throws if a credential file or a secret is in it. */
+async function checkPatch(repo, text) {
+	const { mail, sections } = patchSections(text)
+	await readBinaries(repo, sections)
+	if (hasSecret(repo, mail) || sections.some((s) => CREDENTIAL_FILE.test(s.path) || hasSecret(repo, s.lines.join('\n'))))
+		throw saveError('files could not be left out')
+}
+
 /** The patch text of `range`, without the paths in `skip`. Adds to `skip` (path → why) the
  *  credential files, files with a secret on any line of the patch, and files too large. */
 async function buildPatch(repo, range, skip, max) {
@@ -1524,16 +1552,16 @@ async function buildPatch(repo, range, skip, max) {
 			size -= n
 		}
 	}
-	const secret = (s) => SECRET_SHAPE.test(s) || repo.secrets.some((x) => s.includes(x))
 	for (let round = 0; round < 6; round++) {
 		const before = skip.size
+		const out = excluding(skip.keys())
 		let patch
 		try {
 			patch = patchSections(await repo.git([
 				'format-patch', '--stdout', '-p', '--binary', '--full-index', '--no-renames', '--no-signature', '--no-attach', '--no-thread', '--no-cover-letter',
 				'--no-encode-email-headers', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '--unified=3', '--src-prefix=a/', '--dst-prefix=b/',
-				...range, '--', '.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`),
-			]))
+				...(out.input ? ['--stdin'] : []), ...range, '--', '.', ...out.args,
+			], { input: out.input && `--\n${out.input}` }))
 			await readBinaries(repo, patch.sections)
 		} catch (e) {
 			// More than git's output may be: keep files whose diff fits even in the worst case.
@@ -1544,8 +1572,8 @@ async function buildPatch(repo, range, skip, max) {
 		}
 		const { text, mail, sections } = patch
 		// git am would put a secret of a commit message back: the caller squashes instead.
-		if (secret(mail)) throw saveError('secret in a commit message')
-		for (const s of sections) if (secret(s.lines.join('\n'))) skip.set(s.path, 'credential')
+		if (hasSecret(repo, mail)) throw saveError('secret in a commit message')
+		for (const s of sections) if (hasSecret(repo, s.lines.join('\n'))) skip.set(s.path, 'credential')
 		if (skip.size === before) shrink(sections.map((s) => [s.path, s.size]), text.length, max)
 		if (skip.size > before) continue
 		if (text.length > max) throw saveError('too large')
@@ -1555,8 +1583,9 @@ async function buildPatch(repo, range, skip, max) {
 }
 
 /** A commit object (no ref points to it) of HEAD plus the uncommitted and new files,
- *  or null if there are none. The repository's own index is not touched. */
-async function snapshotWorktree(repo, tmp, skip) {
+ *  or null if there are none. The repository's own index is not touched. Adds words to
+ *  `lost` for files git cannot read. */
+async function snapshotWorktree(repo, tmp, skip, lost) {
 	const index = join(tmp, 'index')
 	const env = { GIT_INDEX_FILE: index }
 	try {
@@ -1571,7 +1600,7 @@ async function snapshotWorktree(repo, tmp, skip) {
 		if (e?.safe) throw e
 	}
 	await repo.git(repo.head ? ['read-tree', '--reset', repo.head] : ['read-tree', '--empty'], { env })
-	const list = async (kind) => (await repo.git(['ls-files', kind, '--exclude-standard', '-z'], { env })).split('\0').filter(Boolean).map(utf8)
+	const list = async (kind) => (await repo.git(['ls-files', kind, '--exclude-standard', '-z'], { env })).split('\0').filter(Boolean)
 	const fresh = (await list('-o')).map((path) => ({ path, own: repo.dir === WORKDIR && path.match(/^(artifacts\/[^]*|\.fermi-[^/]*|\.mcp\.json|fermi-browser)(\/|$)/) }))
 	for (const { path, own } of [...fresh, ...(await list('-m')).map((path) => ({ path }))]) {
 		if (own) skip.set(own[1], 'runner')
@@ -1579,11 +1608,15 @@ async function snapshotWorktree(repo, tmp, skip) {
 		else if (CREDENTIAL_FILE.test(path)) skip.set(path, 'credential')
 		else {
 			try {
-				if (lstatSync(join(repo.dir, path)).size > UPLOAD_MAX_BYTES) skip.set(path, 'too large')
+				if (lstatSync(Buffer.concat([Buffer.from(`${repo.dir}/`), Buffer.from(path, 'latin1')])).size > UPLOAD_MAX_BYTES) skip.set(path, 'too large')
 			} catch {}
 		}
 	}
-	await repo.git(['add', '-A', '--ignore-errors', '--', '.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`)], { env, okCodes: [0, 1] })
+	const input = ['.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`), ''].join('\0')
+	await repo.git(['add', '-A', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input }).catch((e) => {
+		if (e.code !== 1) throw e
+		lost.push('some uncommitted files (git add failed)') // the others were added
+	})
 	const tree = (await repo.git(['write-tree'], { env })).trim()
 	const old = repo.head ? (await repo.git(['rev-parse', `${repo.head}^{tree}`])).trim() : EMPTY_TREE
 	return tree === old ? null : commitTree(repo, tree, repo.head, 'Uncommitted work of a failed run')
@@ -1619,7 +1652,8 @@ async function stashCommit(repo, stash, base, untracked, tmp) {
 async function savePatch(repo, tip, { file, tmp, worktree, covered }) {
 	const r = { base: tip, skip: new Map(), lost: [], text: '' }
 	// Renamed into place: a write that fails leaves the patch before it whole.
-	const write = (text) => {
+	const write = async (text) => {
+		await checkPatch(repo, text)
 		if (file) {
 			mkdirSync(join(WORKDIR, 'artifacts'), { recursive: true })
 			writeFileSync(join(tmp, 'patch'), text, 'latin1')
@@ -1627,7 +1661,7 @@ async function savePatch(repo, tip, { file, tmp, worktree, covered }) {
 		}
 		r.text = text
 	}
-	const snapshot = () => snapshotWorktree(repo, mkdtempSync(join(tmp, 'wt-')), r.skip)
+	const snapshot = () => snapshotWorktree(repo, mkdtempSync(join(tmp, 'wt-')), r.skip, r.lost)
 	const commits = tip ? await unpushedCommits(repo, tip, covered) : []
 	let snap
 	try {
@@ -1650,7 +1684,7 @@ async function savePatch(repo, tip, { file, tmp, worktree, covered }) {
 				if (e?.message !== 'secret in a commit message') throw e
 				text = await buildPatch(repo, await squash(), r.skip, UPLOAD_MAX_BYTES)
 			}
-			if (text) write(text) // the commits are safe even if the rest runs out of time
+			if (text) await write(text) // the commits are safe even if the rest runs out of time
 		} catch (e) {
 			// Uncommitted edits alone would not apply to `base`.
 			r.lost.push(`${all.length} commit(s)${worktree ? ' and any uncommitted files' : ''} (${saveReason(e)})`)
@@ -1661,7 +1695,7 @@ async function savePatch(repo, tip, { file, tmp, worktree, covered }) {
 		try {
 			snap ??= await snapshot()
 			const text = snap && (await buildPatch(repo, commitRange(snap, repo.head), r.skip, UPLOAD_MAX_BYTES - r.text.length))
-			if (text) write(r.text + text)
+			if (text) await write(r.text + text)
 		} catch (e) {
 			r.lost.push(`uncommitted files (${saveReason(e)})`)
 		}
@@ -1669,7 +1703,7 @@ async function savePatch(repo, tip, { file, tmp, worktree, covered }) {
 	return r
 }
 
-/** Save the unpushed work of every clone. → { patches: [{ name, base }], missing: [words] } */
+/** Save the unpushed work of every clone. → { patches: [{ name, base, text }], missing: [words] } */
 async function collectUnpushedWork(deadline) {
 	const patches = []
 	const missing = []
@@ -1683,7 +1717,7 @@ async function collectUnpushedWork(deadline) {
 		const r = await savePatch(repo, tip, { file: full ? null : join(WORKDIR, 'artifacts', name), tmp, worktree, covered })
 		if (tip) covered.push(tip)
 		if (r.text && full) more++
-		else if (r.text) patches.push({ name, base: r.base })
+		else if (r.text) patches.push({ name, base: r.base, text: r.text })
 		missing.push(...r.lost)
 		for (const why of r.skip.values()) if (why in counts) counts[why]++
 	}
@@ -1743,7 +1777,7 @@ async function saveUnpushedWork(payload) {
 		const saved = []
 		for (const p of patches) {
 			sentPatches.add(p.name)
-			if (await uploadArtifact(p.name, uploadUntil)) saved.push(p)
+			if (await uploadArtifact(p.name, uploadUntil, Buffer.from(p.text, 'latin1'))) saved.push(p)
 			else missing.push(`${p.name} (upload failed)`)
 		}
 		const lost = missing.length ? `not saved: ${missing.join(', ')}` : ''
