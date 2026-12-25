@@ -11,7 +11,7 @@
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
@@ -89,7 +89,7 @@ function saveSessionId(id) {
 	} catch {}
 }
 
-async function api(path, body = {}, retries = 0) {
+async function api(path, body = {}, retries = 0, timeoutMs = API_TIMEOUT_MS) {
 	let lastErr
 	for (let attempt = 0; attempt <= retries; attempt++) {
 		try {
@@ -97,7 +97,7 @@ async function api(path, body = {}, retries = 0) {
 				method: 'POST',
 				headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
 				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(API_TIMEOUT_MS),
+				signal: AbortSignal.timeout(timeoutMs),
 			})
 			if (res.status === 401) throw new Error('revoked')
 			const text = await res.text()
@@ -123,11 +123,180 @@ async function api(path, body = {}, retries = 0) {
 	throw lastErr
 }
 
+// ---- Restart reasons (#146) ---------------------------------------------------
+// The runner keeps a small state file; the runner that comes up after it reads the
+// file and reports why the last one ended. An end the runner sees itself (crash,
+// signal, power-off) is recorded there; a SIGKILL or a V8 abort leaves none, and
+// systemd's journal lines for the unit fill in the exit code or signal if readable.
+// Reasons hold fixed words, numbers and error class names only: never an error
+// message, command output or prompt text.
+const STATE_FILE = join(WORKDIR, '.fermi-runner-state.json')
+const PROC_DIR = cfg.PROC_DIR ?? '/proc'
+const STATE_MAX_BYTES = 64 * 1024 // the agent can write to WORKDIR; the runner's own file stays far below this
+const REASON_TIMEOUT_MS = 5000
+const RUNNER_UNIT = 'fermi-runner.service'
+
+function procNumber(file, re) {
+	try {
+		const m = readFileSync(join(PROC_DIR, file), 'utf8').match(re)
+		return m ? Number(m[1]) : null
+	} catch {
+		return null
+	}
+}
+
+function bootId() {
+	try {
+		return readFileSync(join(PROC_DIR, 'sys/kernel/random/boot_id'), 'utf8').trim()
+	} catch {
+		return null
+	}
+}
+
+/** The kernel's OOM kill count since boot and the available RAM, now. */
+function memSample() {
+	const kb = procNumber('meminfo', /^MemAvailable:\s+(\d+) kB/m)
+	return { oomKills: procNumber('vmstat', /^oom_kill (\d+)$/m), availMb: kb === null ? null : Math.floor(kb / 1024) }
+}
+
+const oomHit = (before, now) => (Number.isFinite(before) && Number.isFinite(now) ? (now > before ? 'yes' : 'no') : 'unknown')
+const fmtMb = (n) => (Number.isFinite(n) ? `${n}MB` : 'unknown')
+const word = (v, re = /^[A-Za-z0-9_-]{1,40}$/) => (typeof v === 'string' && re.test(v) ? v : null)
+
+let state = null // this process's record, null until initRunnerState
+let previousRunner = false // an earlier runner process left files in WORKDIR
+
+function saveState(patch) {
+	if (!state) return
+	Object.assign(state, patch)
+	try {
+		writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(state), { mode: 0o600 })
+		renameSync(`${STATE_FILE}.tmp`, STATE_FILE)
+	} catch {}
+}
+
+/** Record why this process ends. The first cause wins: later ones follow from it. */
+function recordEnd(end) {
+	if (state && !state.end) saveState({ end: { ...end, availMb: memSample().availMb } })
+}
+
+/** An error as its class, code and line in this file: its message may quote output. */
+function errorEnd(path, e) {
+	const at = String(e?.stack ?? '').match(/box-runner\.mjs:(\d+)/)
+	return { path, exit: 1, error: word(e?.name), errno: word(e?.code), line: at ? Number(at[1]) : null }
+}
+
+/** How systemd saw the runner exit since `sinceMs`, from PID 1's own journal lines. */
+function systemdExit(sinceMs) {
+	try {
+		const text = execFileSync(
+			'journalctl',
+			['-b', '-q', '--no-pager', '-o', 'cat', `--since=@${Math.floor(sinceMs / 1000)}`, '_PID=1', `UNIT=${RUNNER_UNIT}`],
+			{ timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] },
+		).toString()
+		const main = [...text.matchAll(/Main process exited, code=(exited|killed|dumped), status=(\d+)\/([A-Z0-9_]+)/g)].at(-1)
+		return {
+			exit: main?.[1] === 'exited' ? Number(main[2]) : null,
+			signal: main && main[1] !== 'exited' ? `SIG${main[3]}` : null,
+			result: [...text.matchAll(/Failed with result '([a-z-]+)'/g)].at(-1)?.[1] ?? null,
+			oom: /killed by the OOM killer/.test(text),
+		}
+	} catch {
+		return { exit: null, signal: null, result: null, oom: false }
+	}
+}
+
+function formatReason({ path, exit, signal, oom, before, now, during, extra = [] }) {
+	const how = signal ? `signal=${signal}` : `exit=${Number.isInteger(exit) ? exit : 'unknown'}`
+	return [`path=${path}`, how, `oom=${oom}`, `mem_available=${fmtMb(before)} before, ${fmtMb(now)} now of ${fmtMb(memTotalMb())}`, `during=${during}`, ...extra].join('; ')
+}
+
+/** Why the runner that wrote `prev` ended. `prev` is a file: every field is checked. */
+function describeEnd(prev) {
+	const end = prev.end ?? {}
+	const now = memSample()
+	const boot = bootId()
+	const sameBoot = !!prev.boot && prev.boot === boot
+	const rebooted = !!prev.boot && !!boot && prev.boot !== boot
+	// An orderly reboot stops the runner with SIGTERM first, so that end is the reboot's.
+	const seen = rebooted && end.path === 'runner-signal' ? null : word(end.path)
+	const sys = sameBoot && Number.isFinite(prev.startedAt) ? systemdExit(prev.startedAt) : null
+	const extra = []
+	if (word(end.error)) extra.push(`error=${[end.error, word(end.errno)].filter(Boolean).join(' ')}${Number.isInteger(end.line) ? ` at box-runner.mjs:${end.line}` : ''}`)
+	if (sys?.result) extra.push(`systemd=${sys.result}`)
+	return formatReason({
+		path: seen ?? (rebooted ? 'box-reboot' : Number.isFinite(prev.startedAt) ? 'runner-died' : 'unknown'),
+		exit: end.exit ?? sys?.exit,
+		signal: word(end.signal) ?? sys?.signal,
+		oom: sys?.oom || sys?.result === 'oom-kill' ? 'yes' : sameBoot ? oomHit(prev.oomKills, now.oomKills) : 'unknown',
+		before: end.availMb ?? prev.availMb,
+		now: now.availMb,
+		during: word(prev.phase) ?? 'unknown',
+		extra,
+	})
+}
+
+/** The last runner's record; {} if it is missing or unusable. */
+function readState() {
+	try {
+		const st = statSync(STATE_FILE)
+		const prev = st.isFile() && st.size <= STATE_MAX_BYTES ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : null
+		return prev !== null && typeof prev === 'object' ? prev : {}
+	} catch {
+		return {}
+	}
+}
+
+// A crash loop keeps the first reason, which started it, and the last four.
+const capReasons = (list) => (list.length > 5 ? [list[0], ...list.slice(-4)] : list)
+
+function initRunnerState() {
+	// Every runner writes .mcp.json at start, so a lost or corrupt state file does not
+	// turn a restart into a first run; its reason is then `path=unknown`.
+	previousRunner = [STATE_FILE, SESSION_FILE, join(WORKDIR, '.mcp.json')].some((f) => existsSync(f))
+	let unreported = []
+	if (previousRunner) {
+		const prev = readState()
+		// Reasons a runner could not deliver (it died before the gateway answered) are passed on.
+		const carried = (Array.isArray(prev.unreported) ? prev.unreported : []).filter((r) => typeof r === 'string' && /^path=[\w=;:,. -]{1,400}$/.test(r))
+		unreported = capReasons([...carried, describeEnd(prev)])
+	}
+	state = { boot: bootId(), startedAt: Date.now(), phase: 'start', ...memSample(), end: null, unreported }
+	saveState()
+}
+
+let delivering = false
+
+/** Send the queued reasons, one short attempt each. Never await this: the task goes
+ *  first. What the gateway does not accept stays queued for the next call or runner. */
+async function deliverReasons() {
+	if (delivering) return
+	delivering = true
+	while (state.unreported.length) {
+		// Not `runner restarted…`: the gateway adds one to restart_count for each note that
+		// starts with that, and the resume announcement in main() already does.
+		const note = `restart reason: ${state.unreported[0]}`
+		log(note)
+		const ok = await api('/box/report', { note }, 0, REASON_TIMEOUT_MS).then((r) => r?.ok === true, () => false)
+		if (!ok) break
+		saveState({ unreported: state.unreported.slice(1) })
+	}
+	delivering = false
+}
+
+// `once` puts the default action back, so the runner still dies of the signal and
+// systemd sees the same exit as without the handler.
+process.once('SIGTERM', () => {
+	recordEnd({ path: 'runner-signal', signal: 'SIGTERM' })
+	process.kill(process.pid, 'SIGTERM')
+})
+
 // Crashes before the harness runs were invisible (box died silently after
 // "runner up", agent spun to TTL, 2026-09-08). Surface any fatal error to the
 // orchestrator via /box/report, best-effort, before the process exits.
 for (const sig of ['unhandledRejection', 'uncaughtException']) {
 	process.on(sig, async (err) => {
+		recordEnd(errorEnd(sig, err))
 		const msg = `FATAL ${sig}: ${String(err?.stack || err?.message || err).slice(0, 400)}`
 		try {
 			await fetch(`${FERMI_URL}/box/report`, {
@@ -263,7 +432,7 @@ async function writebackInferenceAuth() {
 /** Box RAM in MiB from /proc/meminfo (null off-Linux). */
 function memTotalMb() {
 	try {
-		const m = readFileSync('/proc/meminfo', 'utf8').match(/^MemTotal:\s+(\d+) kB/m)
+		const m = readFileSync(join(PROC_DIR, 'meminfo'), 'utf8').match(/^MemTotal:\s+(\d+) kB/m)
 		return m ? Math.floor(Number(m[1]) / 1024) : null
 	} catch {
 		return null
@@ -519,7 +688,7 @@ function runAntigravityAcp(prompt) {
 			resolvePromise(payload)
 		}
 
-		const finishSuccess = (stopReason) => {
+		const finishSuccess = (stopReason, endedBy = 'harness-exit') => {
 			const ok = stopReason === 'end_turn' || stopReason === 'stop_sequence'
 			finish({
 				code: ok ? 0 : 1,
@@ -533,6 +702,7 @@ function runAntigravityAcp(prompt) {
 					stop_reason: stopReason,
 				},
 				err,
+				endedBy,
 			})
 		}
 
@@ -541,7 +711,7 @@ function runAntigravityAcp(prompt) {
 		const armAsyncTimers = (immediateSettle = false) => {
 			if (!waitingAsync || settled) return
 			if (asyncIdleTimer) clearTimeout(asyncIdleTimer)
-			asyncIdleTimer = setTimeout(() => finishSuccess(asyncStopReason), ACP_ASYNC_IDLE_MS)
+			asyncIdleTimer = setTimeout(() => finishSuccess(asyncStopReason, 'acp-idle-timer'), ACP_ASYNC_IDLE_MS)
 			if (hasResultSinceAsync()) {
 				if (asyncDoneTimer) clearTimeout(asyncDoneTimer)
 				asyncDoneTimer = setTimeout(
@@ -599,6 +769,8 @@ function runAntigravityAcp(prompt) {
 				} catch {
 					continue
 				}
+				// `null` is valid JSON: reading a field of it here would crash the runner.
+				if (msg === null || typeof msg !== 'object') continue
 				if (msg.id != null && !msg.method) {
 					const wait = pending.get(msg.id)
 					if (wait) {
@@ -1060,7 +1232,16 @@ function extractResult(resultEvent) {
 async function uploadArtifacts() {
 	const dir = join(WORKDIR, 'artifacts')
 	if (!existsSync(dir)) return
-	for (const name of readdirSync(dir).slice(0, 50)) {
+	let names
+	try {
+		names = readdirSync(dir)
+	} catch (e) {
+		// `artifacts` can be a file or unreadable. Throwing here ended the runner before
+		// /box/complete, so systemd restarted it and the whole task ran again.
+		log('artifacts not readable:', String(e?.code ?? e))
+		return
+	}
+	for (const name of names.slice(0, 50)) {
 		const path = join(dir, name)
 		try {
 			const st = statSync(path)
@@ -1082,6 +1263,7 @@ async function uploadArtifacts() {
 }
 
 function powerOff() {
+	recordEnd({ path: 'power-off', exit: 0 })
 	if (cfg.RUNNER_SELF_SHUTDOWN === '1') {
 		log('powering off')
 		try {
@@ -1095,11 +1277,13 @@ function powerOff() {
 
 async function main() {
 	mkdirSync(WORKDIR, { recursive: true })
+	initRunnerState()
 	writeMcpConfig()
 	log(`box-runner up route=${ROUTE} fermi=${FERMI_URL}`)
 
 	let hbInFlight = false
 	setInterval(() => {
+		saveState(memSample())
 		if (!hbInFlight) {
 			hbInFlight = true
 			api('/box/heartbeat')
@@ -1109,7 +1293,9 @@ async function main() {
 		writebackInferenceAuth().catch((e) => log('auth writeback failed:', String(e)))
 	}, HEARTBEAT_MS)
 	await api('/box/heartbeat', {}, 2)
+	deliverReasons()
 	await bootstrapInference()
+	saveState({ phase: 'poll' })
 
 	const pendingFollowups = []
 	let idlePolls = 0
@@ -1119,6 +1305,7 @@ async function main() {
 	// it for a fresh boot that abandoned work (fermi#42).
 	let announced = false
 	let ranTask = false // an interrupt rerun re-polls its own task: that is not a restart
+	let pollFailed = false // a poll of this process got no usable reply
 	let verified = null // the task this process already verified: its re-poll reuses the nonce
 
 	for (;;) {
@@ -1127,6 +1314,7 @@ async function main() {
 			poll = await api('/box/poll', { lease_minutes: 60, supports: ['effort'] })
 		} catch (e) {
 			if (String(e.message) === 'revoked') powerOff()
+			pollFailed = true
 			log('poll failed:', String(e))
 			await new Promise((r) => setTimeout(r, POLL_MS))
 			continue
@@ -1146,6 +1334,16 @@ async function main() {
 		if (stopping) {
 			log('stop requested')
 			powerOff()
+		}
+		// `resumed` says this box already holds the task. With no earlier runner here, it
+		// is this process that holds it: the poll that claimed it lost its reply. That is
+		// not a restart, so it must not be counted or resumed as one.
+		const lostReply = poll.resumed === true && !ranTask && pollFailed && !previousRunner
+		if (lostReply) {
+			announced = true
+			const note = `poll reply lost; first run of ${poll.task?.id}, route=${ROUTE}`
+			log(note)
+			await api('/box/report', { note }).catch(() => {})
 		}
 		if (!announced) {
 			announced = true
@@ -1189,7 +1387,7 @@ async function main() {
 			missionModel = payload.model || null
 			missionEffort = payload.effort ?? null
 			const followups = pendingFollowups.splice(0)
-			const resumed = poll.resumed === true && !ranTask
+			const resumed = poll.resumed === true && !ranTask && !lostReply
 			ranTask = true
 			// On AMIs whose fermi-runner.service ExecStopPost arms `shutdown -h +2` on
 			// failure, a restarted runner has <2 min before the kernel halts the box.
@@ -1227,7 +1425,8 @@ async function main() {
 			const resumeSid = resumed && ROUTE === 'claude' ? readSavedSessionId() : null
 			// antigravity reports the level its session confirms (runAntigravityAcp).
 			if (missionEffort && ROUTE === 'claude') await reportEffort(missionEffort, 'claude --effort')
-			let { code, resultEvent, err } = await runHarness(buildPrompt(payload, followups, sessions, resumed), resumeSid)
+			saveState({ phase: 'harness', ...memSample() })
+			let { code, resultEvent, err, endedBy = 'harness-exit' } = await runHarness(buildPrompt(payload, followups, sessions, resumed), resumeSid)
 			// One corrective rerun when the harness claims success but the proof
 			// contract mechanically fails locally — honest agents self-correct
 			// here instead of being refused at /box/complete.
@@ -1236,6 +1435,10 @@ async function main() {
 				const proofFail = localProofFailure(payload)
 				if (proofFail) {
 					log(`proof self-check failed (${proofFail}); corrective rerun`)
+					const now = memSample()
+					const reason = formatReason({ path: 'proof-rerun', exit: code, oom: oomHit(state.oomKills, now.oomKills), before: state.availMb, now: now.availMb, during: 'harness', extra: [`ended_by=${endedBy}`] })
+					saveState({ unreported: capReasons([...state.unreported, reason]) })
+					deliverReasons()
 					const rerun = await runHarness(
 						buildPrompt(payload, [...followups, `Your previous attempt did not satisfy the proof contract: ${proofFail}. Fix the work so the contract passes, then finish.`], sessions, resumed),
 					)
@@ -1267,6 +1470,7 @@ async function main() {
 					)
 				} catch {}
 			}
+			saveState({ phase: 'finish' })
 			await uploadArtifacts()
 			// Inference cost from the stream-json result event (total_cost_usd).
 			const inferenceCost = Number(resultEvent?.total_cost_usd) || 0
@@ -1308,6 +1512,7 @@ async function main() {
 }
 
 main().catch((e) => {
+	recordEnd(errorEnd('runner-error', e))
 	log('fatal:', String(e))
 	process.exit(1)
 })
