@@ -89,7 +89,7 @@ function saveSessionId(id) {
 	} catch {}
 }
 
-async function api(path, body = {}, retries = 0) {
+async function api(path, body = {}, retries = 0, timeoutMs = API_TIMEOUT_MS) {
 	let lastErr
 	for (let attempt = 0; attempt <= retries; attempt++) {
 		try {
@@ -97,7 +97,7 @@ async function api(path, body = {}, retries = 0) {
 				method: 'POST',
 				headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
 				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(API_TIMEOUT_MS),
+				signal: AbortSignal.timeout(timeoutMs),
 			})
 			if (res.status === 401) throw new Error('revoked')
 			const text = await res.text()
@@ -132,6 +132,8 @@ async function api(path, body = {}, retries = 0) {
 // message, command output or prompt text.
 const STATE_FILE = join(WORKDIR, '.fermi-runner-state.json')
 const PROC_DIR = cfg.PROC_DIR ?? '/proc'
+const STATE_MAX_BYTES = 64 * 1024 // the agent can write to WORKDIR; the runner's own file stays far below this
+const REASON_TIMEOUT_MS = 5000
 const RUNNER_UNIT = 'fermi-runner.service'
 
 function procNumber(file, re) {
@@ -162,7 +164,7 @@ const fmtMb = (n) => (Number.isFinite(n) ? `${n}MB` : 'unknown')
 const word = (v, re = /^[A-Za-z0-9_-]{1,40}$/) => (typeof v === 'string' && re.test(v) ? v : null)
 
 let state = null // this process's record, null until initRunnerState
-let previousRunner = false // an earlier runner process left a record in WORKDIR
+let previousRunner = false // an earlier runner process left files in WORKDIR
 
 function saveState(patch) {
 	if (!state) return
@@ -213,13 +215,17 @@ function formatReason({ path, exit, signal, oom, before, now, during, extra = []
 function describeEnd(prev) {
 	const end = prev.end ?? {}
 	const now = memSample()
-	const sameBoot = !!prev.boot && prev.boot === bootId()
+	const boot = bootId()
+	const sameBoot = !!prev.boot && prev.boot === boot
+	const rebooted = !!prev.boot && !!boot && prev.boot !== boot
+	// An orderly reboot stops the runner with SIGTERM first, so that end is the reboot's.
+	const seen = rebooted && end.path === 'runner-signal' ? null : word(end.path)
 	const sys = sameBoot && Number.isFinite(prev.startedAt) ? systemdExit(prev.startedAt) : null
 	const extra = []
 	if (word(end.error)) extra.push(`error=${[end.error, word(end.errno)].filter(Boolean).join(' ')}${Number.isInteger(end.line) ? ` at box-runner.mjs:${end.line}` : ''}`)
 	if (sys?.result) extra.push(`systemd=${sys.result}`)
 	return formatReason({
-		path: word(end.path) ?? (prev.boot && !sameBoot ? 'box-reboot' : 'runner-died'),
+		path: seen ?? (rebooted ? 'box-reboot' : Number.isFinite(prev.startedAt) ? 'runner-died' : 'unknown'),
 		exit: end.exit ?? sys?.exit,
 		signal: word(end.signal) ?? sys?.signal,
 		oom: sys?.oom || sys?.result === 'oom-kill' ? 'yes' : sameBoot ? oomHit(prev.oomKills, now.oomKills) : 'unknown',
@@ -230,34 +236,52 @@ function describeEnd(prev) {
 	})
 }
 
-function initRunnerState() {
-	let prev = null
+/** The last runner's record; {} if it is missing or unusable. */
+function readState() {
 	try {
-		prev = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
-	} catch {}
-	previousRunner = prev !== null && typeof prev === 'object'
+		const st = statSync(STATE_FILE)
+		const prev = st.isFile() && st.size <= STATE_MAX_BYTES ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : null
+		return prev !== null && typeof prev === 'object' ? prev : {}
+	} catch {
+		return {}
+	}
+}
+
+// A crash loop keeps the first reason, which started it, and the last four.
+const capReasons = (list) => (list.length > 5 ? [list[0], ...list.slice(-4)] : list)
+
+function initRunnerState() {
+	// Every runner writes .mcp.json at start, so a lost or corrupt state file does not
+	// turn a restart into a first run; its reason is then `path=unknown`.
+	previousRunner = [STATE_FILE, SESSION_FILE, join(WORKDIR, '.mcp.json')].some((f) => existsSync(f))
 	let unreported = []
 	if (previousRunner) {
-		// Reasons a runner could not deliver (it died before the gateway answered) are
-		// passed on. A crash loop keeps the first, which started it, and the last four.
+		const prev = readState()
+		// Reasons a runner could not deliver (it died before the gateway answered) are passed on.
 		const carried = (Array.isArray(prev.unreported) ? prev.unreported : []).filter((r) => typeof r === 'string' && /^path=[\w=;:,. -]{1,400}$/.test(r))
-		unreported = [...carried, describeEnd(prev)]
-		if (unreported.length > 5) unreported = [unreported[0], ...unreported.slice(-4)]
+		unreported = capReasons([...carried, describeEnd(prev)])
 	}
 	state = { boot: bootId(), startedAt: Date.now(), phase: 'start', ...memSample(), end: null, unreported }
 	saveState()
 }
 
-// Not `runner restarted…`: the gateway adds one to restart_count for each note that
-// starts with that, and the resume announcement in main() already does.
-async function reportRestart(reason) {
-	const note = `restart reason: ${reason}`
-	log(note)
-	return api('/box/report', { note }, 1).then((r) => r?.ok === true, () => false)
-}
+let delivering = false
 
-async function reportPreviousEnds() {
-	while (state.unreported.length && (await reportRestart(state.unreported[0]))) saveState({ unreported: state.unreported.slice(1) })
+/** Send the queued reasons, one short attempt each. Never await this: the task goes
+ *  first. What the gateway does not accept stays queued for the next call or runner. */
+async function deliverReasons() {
+	if (delivering) return
+	delivering = true
+	while (state.unreported.length) {
+		// Not `runner restarted…`: the gateway adds one to restart_count for each note that
+		// starts with that, and the resume announcement in main() already does.
+		const note = `restart reason: ${state.unreported[0]}`
+		log(note)
+		const ok = await api('/box/report', { note }, 0, REASON_TIMEOUT_MS).then((r) => r?.ok === true, () => false)
+		if (!ok) break
+		saveState({ unreported: state.unreported.slice(1) })
+	}
+	delivering = false
 }
 
 // `once` puts the default action back, so the runner still dies of the signal and
@@ -1269,7 +1293,7 @@ async function main() {
 		writebackInferenceAuth().catch((e) => log('auth writeback failed:', String(e)))
 	}, HEARTBEAT_MS)
 	await api('/box/heartbeat', {}, 2)
-	await reportPreviousEnds()
+	deliverReasons()
 	await bootstrapInference()
 	saveState({ phase: 'poll' })
 
@@ -1323,7 +1347,6 @@ async function main() {
 		}
 		if (!announced) {
 			announced = true
-			await reportPreviousEnds() // what the start could not deliver
 			const note = poll.resumed
 				? `runner restarted; resuming ${poll.task?.id}, route=${ROUTE}; ${memSummary()}`
 				: `runner up, route=${ROUTE}`
@@ -1413,9 +1436,9 @@ async function main() {
 				if (proofFail) {
 					log(`proof self-check failed (${proofFail}); corrective rerun`)
 					const now = memSample()
-					await reportRestart(
-						formatReason({ path: 'proof-rerun', exit: code, oom: oomHit(state.oomKills, now.oomKills), before: state.availMb, now: now.availMb, during: 'harness', extra: [`ended_by=${endedBy}`] }),
-					)
+					const reason = formatReason({ path: 'proof-rerun', exit: code, oom: oomHit(state.oomKills, now.oomKills), before: state.availMb, now: now.availMb, during: 'harness', extra: [`ended_by=${endedBy}`] })
+					saveState({ unreported: capReasons([...state.unreported, reason]) })
+					deliverReasons()
 					const rerun = await runHarness(
 						buildPrompt(payload, [...followups, `Your previous attempt did not satisfy the proof contract: ${proofFail}. Fix the work so the contract passes, then finish.`], sessions, resumed),
 					)

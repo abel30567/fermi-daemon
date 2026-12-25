@@ -17,7 +17,7 @@ const FAKE = join(ROOT, 'test/fixtures/fake-claude-once.mjs')
 // harness's spawn records and the runner's output once the runner exits.
 // A `slow` harness stalls until the gateway gets a stuck note.
 // `home` reuses an earlier run's home (a restarted runner), `onCall(call, child)`
-// sees each gateway call, `gateway(url, res, polls)` may answer one itself (true).
+// sees each gateway call, `gateway(url, res, polls, call)` may answer one itself (true).
 async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup, resumed, home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-'))), onCall, gateway } = {}) {
   const work = join(home, 'work')
   mkdirSync(work, { recursive: true })
@@ -36,7 +36,7 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
       calls.push({ path: req.url, body: json ? JSON.parse(body) : body })
       if (calls.at(-1).body.note?.startsWith('⚠️ possibly stuck')) writeFileSync(join(home, 'stuck'), '')
       onCall?.(calls.at(-1), child)
-      if (gateway?.(req.url, res, polls)) return void (req.url === '/box/poll' && polls++)
+      if (gateway?.(req.url, res, polls, calls.at(-1))) return void (req.url === '/box/poll' && polls++)
       const reply = (o) => res.end(JSON.stringify(o))
       if (req.url === '/box/inference-auth') return reply({ ok: true, secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'tok', CPA_API_KEY: 'cpa', AGY_ACP_TOKEN: JSON.stringify({ token: { refresh_token: 'fake-agy-refresh' }, auth_method: 'oauth-personal' }) }, versions: { AGY_ACP_TOKEN: 7, CPA_AUTH_CODEX: 3 } })
       if (req.url === '/box/inference-auth/update') return reply({ ok: true, updated: Object.keys(calls.at(-1).body.secrets ?? {}), versions: { AGY_ACP_TOKEN: 8 } })
@@ -67,6 +67,7 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
   child.stderr.on('data', (d) => (out += d))
   const [code, signal] = await new Promise((r) => child.on('exit', (...a) => r(a)))
   server.close()
+  server.closeAllConnections() // a call the gateway left unanswered
   const log = join(home, 'once.log')
   const spawns = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []
   const completes = calls.filter((c) => c.path === '/box/complete').map((c) => c.body)
@@ -867,6 +868,120 @@ describe('ISSUE-146: every restart reports its reason', () => {
     assert.match(reasons(r)[0], /^restart reason: path=box-reboot; exit=unknown; oom=unknown; .*; during=harness$/)
   })
 
+  test('orderly reboot mid-task: SIGTERM comes first, the reason is still box-reboot', async () => {
+    const r = await killAndRestart('SIGTERM', fakeBox(), { boot: 'boot-2', journal: [] })
+    assert.match(reasons(r)[0], /^restart reason: path=box-reboot; signal=SIGTERM; oom=unknown; .*; during=harness$/)
+  })
+
+  // The first poll gets no reply; the next one hands back the task it had claimed.
+  const firstPollLost = (url, res, polls) => {
+    if (url !== '/box/poll') return false
+    if (polls === 0) res.destroy()
+    else res.end(JSON.stringify({ resumed: true, task: { id: 't1', payload: JSON.stringify({ prompt: 'do it', proof_contract: 'free text' }) } }))
+    return true
+  }
+
+  // A first run, then a restart whose state file `spoil` has damaged.
+  async function spoiltRestart(spoil, opts = {}) {
+    const box = fakeBox({ journal: [] })
+    const first = await runBox({ env: box.env })
+    spoil(join(first.work, '.fermi-runner-state.json'))
+    rmSync(join(first.home, 'once.log'))
+    return runBox({ home: first.home, resumed: true, ...opts, env: { ...box.env, ...opts.env } })
+  }
+  const scheduled = (ms) => {
+    const f = join(mkdtempSync(join(tmpdir(), 'i146-')), 'scheduled')
+    writeFileSync(f, `USEC=${(Date.now() + ms) * 1000}\nMODE=poweroff\n`)
+    return f
+  }
+
+  for (const [name, spoil] of [
+    ['truncated', (f) => writeFileSync(f, '{"boot":"b')],
+    ['not an object', (f) => writeFileSync(f, 'null')],
+    ['deleted', (f) => rmSync(f)],
+    ['too large to parse', (f) => writeFileSync(f, JSON.stringify({ boot: 'boot-1', startedAt: 1, end: { path: 'power-off' }, pad: 'x'.repeat(64 * 1024) }))],
+  ])
+    test(`state file ${name}: still a counted restart after a failed poll, reason unknown, shutdown check kept`, async () => {
+      const r = await spoiltRestart(spoil, { gateway: firstPollLost })
+      assert.equal(r.completes[0]?.status, 'done', r.out)
+      assert.equal(counted(r).length, 1, r.notes.join('\n'))
+      assert.equal(reasons(r).length, 1, r.notes.join('\n'))
+      assert.match(reasons(r)[0], /^restart reason: path=unknown; exit=unknown; oom=unknown; mem_available=unknown before, .*; during=unknown$/)
+      assert.match(r.spawns[0].prompt, /RESUME NOTICE/)
+      const late = await spoiltRestart(spoil, { gateway: firstPollLost, env: { SYSTEMD_SHUTDOWN_FILE: scheduled(100_000) } })
+      assert.equal(late.spawns.length, 0, late.out)
+      assert.match(late.completes[0].result, /^runner_restarted_shutdown_pending:/)
+    })
+
+  test('a reason the gateway never answers holds up neither the poll, the shutdown check, a rerun nor the completion', async () => {
+    let gaveUp = 0 // reasons whose attempt timed out before the completion: something waited for it
+    let completed = false
+    const hang = (url, res, polls, call) => {
+      if (url === '/box/complete') completed = true
+      if (!call.body.note?.startsWith('restart reason: ')) return false
+      completed = false
+      res.on('close', () => completed || gaveUp++)
+      return true // no reply at all
+    }
+    const late = await spoiltRestart(() => {}, { gateway: hang, env: { SYSTEMD_SHUTDOWN_FILE: scheduled(100_000) } })
+    assert.match(late.completes[0].result, /^runner_restarted_shutdown_pending:/)
+    assert.equal(reasons(late).length, 1, late.notes.join('\n'))
+    assert.equal(stateOf(late).unreported.length, 1)
+    const rerun = await runBox({ env: fakeBox().env, gateway: hang, payload: { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
+    assert.equal(rerun.spawns.length, 2, rerun.out)
+    assert.equal(rerun.completes[0].status, 'failed')
+    assert.equal(gaveUp, 0)
+  })
+
+  test('a rejected proof-rerun reason stays queued and the next runner sends it', async () => {
+    const box = fakeBox({ journal: [] })
+    const gateway = (url, res, polls, call) => call.body.note?.startsWith('restart reason: ') && (res.end('{"ok":false}'), true)
+    const first = await runBox({ env: box.env, gateway, payload: { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
+    assert.equal(stateOf(first).unreported.length, 1, first.out)
+    const second = await runBox({ home: first.home, env: box.env })
+    assert.deepEqual(reasons(second).map((n) => n.match(/path=([\w-]+)/)[1]), ['proof-rerun', 'power-off'])
+    assert.deepEqual(stateOf(second).unreported, [])
+  })
+
+  test('carried reasons: anything not shaped like one is dropped, and only the first and the last four are kept', async () => {
+    const good = [1, 2, 3, 4, 5, 6].map((n) => `path=runner-died; exit=${n}`)
+    const r = await spoiltRestart((f) => {
+      const prev = JSON.parse(readFileSync(f, 'utf8'))
+      writeFileSync(f, JSON.stringify({ ...prev, unreported: ['sekret', 7, null, { a: 1 }, 'path=x\nsekret', `path=${'x'.repeat(500)}`, ...good] }))
+    })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.deepEqual(reasons(r).slice(0, 4), [good[0], ...good.slice(-3)].map((g) => `restart reason: ${g}`))
+    assert.equal(reasons(r).length, 5, r.notes.join('\n'))
+    assert.match(reasons(r)[4], /path=power-off/)
+  })
+
+  test('first cause wins: a SIGTERM during the crash report does not replace the crash', async () => {
+    const box = fakeBox({ journal: [] })
+    const codex = { ...box.env, ROUTE: 'codex', CPA_DIR: join(box.dir, 'cpa'), CPA_BIN: '/nonexistent/cpa' }
+    const fatal = (call) => call.body.note?.startsWith('FATAL ')
+    const first = await runBox({ env: codex, gateway: (url, res, polls, call) => fatal(call), onCall: (c, child) => fatal(c) && child.kill('SIGTERM') })
+    assert.equal(first.signal, 'SIGTERM', first.out)
+    assert.equal(stateOf(first).end.path, 'uncaughtException')
+  })
+
+  test('the heartbeat refreshes the memory sample: "before" is the last value seen, not the one at the start', async () => {
+    const box = fakeBox({ journal: [] })
+    let beats = null // heartbeats since the change; the first may carry an older sample
+    const first = await runBox({
+      mode: 'slow',
+      env: { ...box.env, PROGRESS_MS: '50', HEARTBEAT_MS: '50' },
+      onCall: (c, child) => {
+        if (beats === null && c.body.note?.startsWith('working: turns=2')) {
+          box.set({ availMb: 500 })
+          beats = 0
+        } else if (beats !== null && c.path === '/box/heartbeat' && ++beats === 2) child.kill('SIGKILL')
+      },
+    })
+    writeFileSync(join(first.home, 'stuck'), '')
+    const r = await runBox({ home: first.home, env: box.env, resumed: true })
+    assert.match(reasons(r)[0], /mem_available=500MB before/)
+  })
+
   test('uncaught exception: exit 1 with the error class and code, not its message', async () => {
     const box = fakeBox({ journal: [] })
     const codex = { ...box.env, ROUTE: 'codex', CPA_DIR: join(box.dir, 'cpa'), CPA_BIN: '/nonexistent/cpa' }
@@ -953,14 +1068,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   })
 
   test('fix: a lost reply to the claiming poll is not a restart: own note, no count, no resume prompt', async () => {
-    const task = { id: 't1', payload: JSON.stringify({ prompt: 'do it', proof_contract: 'free text' }) }
-    const gateway = (url, res, polls) => {
-      if (url !== '/box/poll') return false
-      if (polls === 0) res.destroy()
-      else res.end(JSON.stringify({ task, resumed: true }))
-      return true
-    }
-    const r = await runBox({ env: fakeBox().env, gateway })
+    const r = await runBox({ env: fakeBox().env, gateway: firstPollLost })
     assert.equal(r.completes[0].status, 'done', r.out)
     assert.equal(counted(r).length, 0, r.notes.join('\n'))
     assert.equal(r.notes[0], 'poll reply lost; first run of t1, route=claude')
