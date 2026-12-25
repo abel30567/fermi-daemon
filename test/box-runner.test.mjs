@@ -833,7 +833,7 @@ describe('ISSUE-146: every restart reports its reason', () => {
       journal: ['Started fermi-runner.service - Fermi cloud-box runner.', 'fermi-runner.service: Main process exited, code=killed, status=9/KILL', "fermi-runner.service: Failed with result 'signal'."],
     })
     assert.equal(reasons(r).length, 1, r.notes.join('\n'))
-    assert.match(reasons(r)[0], /^restart reason: path=runner-died; signal=SIGKILL; oom=yes; mem_available=9000MB before, 12000MB now of \d+MB; during=harness; systemd=signal$/)
+    assert.match(reasons(r)[0], /^restart reason: path=runner-died; signal=SIGKILL; oom=yes; mem_available=9000MB before, 12000MB now of 15625MB; during=harness; systemd=signal$/)
     assert.match(readFileSync(join(box.dir, 'journal-args'), 'utf8'), /^-b -q --no-pager -o cat --since=@\d+ _PID=1 UNIT=fermi-runner\.service$/m)
   })
 
@@ -907,7 +907,7 @@ describe('ISSUE-146: every restart reports its reason', () => {
     const r = await runBox({ env: fakeBox().env, payload: { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
     assert.equal(r.spawns.length, 2, r.out)
     assert.equal(reasons(r).length, 1, r.notes.join('\n'))
-    assert.match(reasons(r)[0], /^restart reason: path=proof-rerun; exit=0; oom=no; mem_available=9000MB before, 9000MB now of \d+MB; during=harness; ended_by=harness-exit$/)
+    assert.match(reasons(r)[0], /^restart reason: path=proof-rerun; exit=0; oom=no; mem_available=9000MB before, 9000MB now of 15625MB; during=harness; ended_by=harness-exit$/)
     assert.equal(counted(r).length, 0)
   })
 

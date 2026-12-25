@@ -408,7 +408,7 @@ async function writebackInferenceAuth() {
 /** Box RAM in MiB from /proc/meminfo (null off-Linux). */
 function memTotalMb() {
 	try {
-		const m = readFileSync('/proc/meminfo', 'utf8').match(/^MemTotal:\s+(\d+) kB/m)
+		const m = readFileSync(join(PROC_DIR, 'meminfo'), 'utf8').match(/^MemTotal:\s+(\d+) kB/m)
 		return m ? Math.floor(Number(m[1]) / 1024) : null
 	} catch {
 		return null
