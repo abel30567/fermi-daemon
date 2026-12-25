@@ -1335,8 +1335,9 @@ function excluding(paths) {
 
 /** Run git in `dir`, in the harness's OS sandbox: the agent controls that repository's
  *  config, and filters set there would otherwise run outside it. Output is latin1, so
- *  one char is one byte. stderr is dropped: it can quote a remote URL with a token. */
-function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, okCodes = [0] } = {}) {
+ *  one char is one byte. stderr goes to `warn` only, never into a result or a log: it can
+ *  quote a remote URL with a token. */
+function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, okCodes = [0], warn = () => {} } = {}) {
 	return new Promise((resolvePromise, reject) => {
 		const ms = Math.min(deadline - Date.now(), capMs)
 		if (ms <= 0) return reject(saveError('out of time'))
@@ -1360,8 +1361,9 @@ function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, 
 					...env,
 				},
 			},
-			(e, stdout) => {
+			(e, stdout, stderr) => {
 				clearTimeout(timer)
+				warn(stderr)
 				if (!e || okCodes.includes(e.code)) return resolvePromise(stdout)
 				reject(Object.assign(saveError(e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too large' : `git ${args[0]} failed`), { code: e.code }))
 			},
@@ -1587,7 +1589,7 @@ async function buildPatch(repo, range, skip, max) {
  *  `lost` for files git cannot read. */
 async function snapshotWorktree(repo, tmp, skip, lost) {
 	const index = join(tmp, 'index')
-	const env = { GIT_INDEX_FILE: index }
+	const env = { GIT_INDEX_FILE: index, LC_ALL: 'C' } // C: the words of git's warnings are read below
 	try {
 		// A copy keeps the file times, so unchanged files are not read again.
 		const own = resolve(repo.dir, (await repo.git(['rev-parse', '--git-path', 'index'])).trim())
@@ -1599,24 +1601,46 @@ async function snapshotWorktree(repo, tmp, skip, lost) {
 	} catch (e) {
 		if (e?.safe) throw e
 	}
+	// What the agent staged stays its work if .gitignore matches it (`git add -f`, `git mv`
+	// into an ignored directory), but `add -A` does not take it back after the reset.
+	const staged = new Set((await repo.git(['diff-index', '--cached', '--ita-visible-in-index', '--name-only', '--no-renames', '--diff-filter=AU', '-z', repo.head ?? EMPTY_TREE], { env })).split('\0').filter(Boolean))
 	await repo.git(repo.head ? ['read-tree', '--reset', repo.head] : ['read-tree', '--empty'], { env })
-	const list = async (kind) => (await repo.git(['ls-files', kind, '--exclude-standard', '-z'], { env })).split('\0').filter(Boolean)
-	const fresh = (await list('-o')).map((path) => ({ path, own: repo.dir === WORKDIR && path.match(/^(artifacts\/[^]*|\.fermi-[^/]*|\.mcp\.json|fermi-browser)(\/|$)/) }))
+	// For a directory or file it cannot read, git only warns and exits 0.
+	let unreadable = false
+	const warn = (stderr) => { unreadable ||= /^(warning: could not open directory|error: cannot lstat) /m.test(stderr) }
+	const list = async (kind) => (await repo.git(['ls-files', kind, '--exclude-standard', '-z'], { env, warn })).split('\0').filter(Boolean)
+	const force = []
+	const fresh = [...staged, ...(await list('-o'))].map((path) => ({ path, own: repo.dir === WORKDIR && path.match(/^(artifacts\/[^]*|\.fermi-[^/]*|\.mcp\.json|fermi-browser)(\/|$)/) }))
 	for (const { path, own } of [...fresh, ...(await list('-m')).map((path) => ({ path }))]) {
 		if (own) skip.set(own[1], 'runner')
 		else if (path.endsWith('/')) skip.set(path.slice(0, -1), 'own patch') // a clone in the clone: innerClones
 		else if (CREDENTIAL_FILE.test(path)) skip.set(path, 'credential')
 		else {
 			try {
-				if (lstatSync(Buffer.concat([Buffer.from(`${repo.dir}/`), Buffer.from(path, 'latin1')])).size > UPLOAD_MAX_BYTES) skip.set(path, 'too large')
-			} catch {}
+				const st = lstatSync(Buffer.concat([Buffer.from(`${repo.dir}/`), Buffer.from(path, 'latin1')]))
+				if (st.size > UPLOAD_MAX_BYTES) skip.set(path, 'too large')
+				else if (staged.delete(path) && !st.isDirectory()) force.push(path)
+			} catch (e) {
+				if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') unreadable = true
+			}
 		}
 	}
-	const input = ['.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`), ''].join('\0')
-	await repo.git(['add', '-A', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input }).catch((e) => {
-		if (e.code !== 1) throw e
-		lost.push('some uncommitted files (git add failed)') // the others were added
-	})
+	let failed = false
+	const add = async (flag, specs) => {
+		let said = ''
+		const input = [...specs, ''].join('\0')
+		await repo.git(['add', flag, '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input, warn: (stderr) => (warn(stderr), (said = stderr)) }).catch((e) => {
+			if (e.code !== 1 && !(flag === '-f' && e.code === 128)) throw e
+			// Exit 1 is also git's answer to an excluded path below an ignored directory: no file is lost by that.
+			const excluded = (line) => [...skip.keys()].some((p) => `${p}/`.startsWith(`${line}/`))
+			const [first, ...rest] = said.split('\n').filter((line) => line && !/^(hint|warning): /.test(line))
+			if (!first?.startsWith('The following paths are ignored by ') || !rest.every(excluded)) failed = true // the others were added
+		})
+	}
+	await add('-A', ['.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`)])
+	if (force.length) await add('-f', force.map((p) => `:(top,literal)${p}`))
+	if (failed) lost.push('some uncommitted files (git add failed)')
+	else if (unreadable) lost.push('some uncommitted files (could not be read)')
 	const tree = (await repo.git(['write-tree'], { env })).trim()
 	const old = repo.head ? (await repo.git(['rev-parse', `${repo.head}^{tree}`])).trim() : EMPTY_TREE
 	return tree === old ? null : commitTree(repo, tree, repo.head, 'Uncommitted work of a failed run')

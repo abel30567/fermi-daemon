@@ -1571,6 +1571,83 @@ PATH='${process.env.PATH}' exec git "\${args[@]}"
     assert.match(result(r), / \| unpushed work not saved: some uncommitted files \(git add failed\)$/)
   })
 
+  test('F11: a directory git cannot read is named in the result, the rest is saved', async () => {
+    const locked = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'locked/work.txt': 'w\n' }), chmodSync(join(repo, 'locked'), 0o300))
+    const src = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'src/one.txt': 'edited\n' }), chmodSync(join(repo, 'src'), 0))
+    const staged = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'build/keep.js': 'k\n' }), git(repo, 'add', '-f', 'build'), chmodSync(join(repo, 'build'), 0))
+    // Root can read every directory: there, a git that prints the same warnings and exits 0.
+    const warns = (kind, line) => {
+      const bin = mkdtempSync(join(tmpdir(), 'i152-git-'))
+      writeFileSync(join(bin, 'git'), `#!/bin/bash
+case " $* " in *' ls-files ${kind} '*) echo "${line}" >&2 ;; esac
+PATH='${process.env.PATH}' exec git "$@"
+`, { mode: 0o755 })
+      return { PATH: `${bin}:${process.env.PATH}` }
+    }
+    const ok = (repo) => put(repo, { 'ok.txt': 'ok\n' })
+    const cases = process.getuid()
+      ? [[locked, {}], [src, {}], [staged, {}]]
+      : [[ok, warns('-o', "warning: could not open directory 'locked/': Permission denied")], [ok, warns('-m', "error: cannot lstat 'src/one.txt': Permission denied")]]
+    for (const [change, env] of cases) {
+      const o = clone(change, { files: { '.gitignore': 'build/\n', 'src/one.txt': '1\n' } })
+      const r = await runBox({ ...limited, env: { ...limited.env, ...env }, payload, setup: o.setup })
+      for (const d of ['locked', 'src', 'build']) if (existsSync(join(o.repo, d))) chmodSync(join(o.repo, d), 0o755)
+      assert.equal(restore(r, o).read('ok.txt'), 'ok\n')
+      assert.match(result(r), /; not saved: some uncommitted files \(could not be read\)$/)
+    }
+  })
+
+  const ignoring = (more) => ({ files: { '.gitignore': 'ignored.txt\nbuild/\n', 'src/app.js': 'app\n', ...more } })
+
+  test('F12: a file staged with git add -f comes back, also as the only change; what is only ignored does not', async () => {
+    for (const alone of [false, true]) {
+      const o = clone((repo) => {
+        if (!alone) put(repo, { 'a.txt': 'edited\n' })
+        put(repo, { 'build/keep.js': 'staged\n', 'build/out.js': 'output\n' })
+        git(repo, 'add', '-f', 'build/keep.js')
+        put(repo, { 'build/keep.js': 'edited since\n' })
+      }, ignoring())
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      const c = restore(r, o)
+      assert.equal(c.read('build/keep.js'), 'edited since\n')
+      assert.equal(c.has('build/out.js'), false)
+      if (!alone) assert.equal(c.read('a.txt'), 'edited\n')
+      assert.doesNotMatch(result(r), /not saved/)
+      assert.match(git(o.repo, 'status', '--porcelain'), /^AM build\/keep\.js$/m, "the clone's own index is untouched")
+    }
+  })
+
+  test('F12: a file moved into an ignored directory with git mv comes back there', async () => {
+    const o = clone((repo) => (mkdirSync(join(repo, 'build')), git(repo, 'mv', 'src/app.js', 'build/app.js')), ignoring())
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('build/app.js'), 'app\n')
+    assert.equal(c.has('src/app.js'), false)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F12: staged ignored files pass the same credential, size and secret filters', async () => {
+    const o = clone((repo) => {
+      put(repo, { 'build/keep.js': 'keep\n', 'build/.env': 'K=sekret\n', 'build/leak.sh': `curl -H ghp_${'Ab1'.repeat(12)}\n`, 'build/big.bin': randomBytes(11 * 1024 * 1024) })
+      git(repo, 'add', '-f', 'build')
+    }, ignoring())
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /sekret|ghp_|\.env/)
+    const c = restore(r, o)
+    assert.equal(c.read('build/keep.js'), 'keep\n')
+    for (const f of ['build/.env', 'build/leak.sh', 'build/big.bin']) assert.equal(c.has(f), false, f)
+    assert.match(result(r), /; not saved: 1 file\(s\) over the upload limit, 2 credential file\(s\)$/)
+  })
+
+  test('an edited credential file below an ignored directory is only counted, not called a failed git add', async () => {
+    for (const bad of [false, true]) {
+      const o = clone((repo) => put(repo, { 'build/.env': 'K=sekret\n', 'ok.txt': 'ok\n', ...(bad && { 'git~1': 'x\n' }) }), ignoring({ 'build/.env': 'K=\n' }))
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.equal(restore(r, o).read('ok.txt'), 'ok\n')
+      assert.match(result(r), bad ? /; not saved: some uncommitted files \(git add failed\), 1 credential file\(s\)$/ : /; not saved: 1 credential file\(s\)$/)
+    }
+  })
+
   test('a symlink in WORKDIR to a clone outside it is not followed', async () => {
     const outside = clone(threeKinds)
     const o = clone(threeKinds)
