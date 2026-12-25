@@ -1804,8 +1804,8 @@ const prompt = fs.readFileSync(0, 'utf8')
 log({ prompt })
 const notice = prompt.includes('TIME LIMIT NOTICE')
 const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: original answer' })
-if (notice) { ${onNotice} }
 out({ type: 'system', subtype: 'init', session_id: 'session-151' })
+if (notice) { ${onNotice} }
 if (!notice) {
   ${RESULT_IN}
   ${onTerm || 'result()'}
@@ -1945,7 +1945,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     }
     // As claude 2.1.332 resumes a session whose background shell was ended.
     const INIT = `out({ type: 'system', subtype: 'init', session_id: 'session-151' })`
-    const RESUMED = `${INIT}; out({ type: 'result', subtype: 'success', is_error: false, result: '' }); ${INIT}`
+    const RESUMED = `out({ type: 'result', subtype: 'success', is_error: false, result: '' }); ${INIT}`
     const API_ERROR = `out({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 429' }] } }); out({ type: 'result', is_error: true, api_error_status: 429, result: 'API Error: 429' }); process.exit(1)`
 
     for (const [what, env, p] of [
@@ -1969,7 +1969,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     for (const [what, env, result] of [
       ['claude, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: WORK }) }), LIMIT],
       ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${WORK}; ${API_ERROR}` }) }), /^harness api_error 429: /],
-      ['claude, woken after its answer, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `fs.writeFileSync('${RESULT}', 'half'); result(); ${INIT}; process.exit(1)` }) }), /^harness exited 1/],
+      ['claude, woken after its answer, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `fs.writeFileSync('${RESULT}', 'half'); result(); ${INIT}; console.error('boom'); process.exitCode = 1; setTimeout(() => process.exit(), 50)` }) }), /^harness exited 1: boom$/],
       ['antigravity, stopped at the limit', () => acpEnv(ACP_WORK), LIMIT],
     ])
       test(`${what}: a notice turn that worked on and then failed makes the run failed, its work saved`, async () => {
