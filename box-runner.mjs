@@ -1272,23 +1272,51 @@ async function uploadArtifact(name, until = Infinity, body = null) {
 
 const sentPatches = new Set() // names saveUnpushedWork tried to upload: one attempt each
 
-/** Ship everything the agent left in WORKDIR/artifacts/ up to R2. */
-async function uploadArtifacts(until = Infinity) {
+const MAX_UPLOADS = 50 // files of one uploadArtifacts pass
+const RUNNER_FILES = ['out.diff', 'harness-stderr.txt', 'harness-result.json']
+
+/** The file name an `artifact` proof contract asks for, else null. */
+function proofFileName(payload) {
+	try {
+		const contract = JSON.parse(payload.proof_contract)
+		return contract?.kind === 'artifact' ? contract.name : null
+	} catch {
+		return null // legacy free-text contract
+	}
+}
+
+/** Ship what the agent left in WORKDIR/artifacts/ up to R2, at most MAX_UPLOADS files:
+ *  `proofFile` first, then the runner's own files, then the rest by name (#157). */
+async function uploadArtifacts(proofFile, until = Infinity) {
 	const dir = join(WORKDIR, 'artifacts')
 	if (!existsSync(dir)) return
 	let names
 	try {
-		names = readdirSync(dir).filter((name) => !sentPatches.has(name))
+		names = readdirSync(dir, { withFileTypes: true }).filter((e) => !e.isDirectory() && !sentPatches.has(e.name)).map((e) => e.name).sort()
 	} catch (e) {
 		// `artifacts` can be a file or unreadable. Throwing here ended the runner before
 		// /box/complete, so systemd restarted it and the whole task ran again.
 		log('artifacts not readable:', String(e?.code ?? e))
 		return
 	}
-	for (const name of names.slice(0, 50)) {
-		if (Date.now() >= until) return log('artifacts: out of time, the rest is not uploaded')
+	const first = [proofFile, ...RUNNER_FILES].filter((name) => names.includes(name))
+	names = [...new Set([...first, ...names])]
+	const leftOut = names.length - MAX_UPLOADS
+	let noted
+	if (leftOut > 0) {
+		const note = `artifacts: ${leftOut} file(s) left out, over the limit of ${MAX_UPLOADS}`
+		log(note)
+		// Sent next to the uploads: a gateway slow to take it does not hold them up.
+		noted = api('/box/report', { note }, 0, REASON_TIMEOUT_MS).catch(() => {})
+	}
+	for (const name of names.slice(0, MAX_UPLOADS)) {
+		if (Date.now() >= until) {
+			log('artifacts: out of time, the rest is not uploaded')
+			break
+		}
 		await uploadArtifact(name, until)
 	}
+	await noted
 }
 
 // ---- Unpushed work of a failed run (#152) --------------------------------------
@@ -2052,7 +2080,7 @@ async function main() {
 			saveState({ phase: 'finish' })
 			const saved = code === 0 ? '' : await saveUnpushedWork(payload)
 			const rem = code !== 0 && payload.repo ? pendingShutdownRemainingMs() : null
-			await uploadArtifacts(rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS)
+			await uploadArtifacts(proofFileName(payload), rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS)
 			// Inference cost from the stream-json result event (total_cost_usd).
 			const inferenceCost = Number(resultEvent?.total_cost_usd) || 0
 			const status = code === 0 ? 'done' : 'failed'
