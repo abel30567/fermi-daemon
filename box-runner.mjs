@@ -652,6 +652,7 @@ function runAntigravityAcp(prompt) {
 		let sessionId = null
 		let prompted = false
 		let notice = null
+		let delivered = false // the RESULT: line is in and no work came after it
 		const pending = new Map()
 
 		const reporter = setInterval(() => {
@@ -810,6 +811,7 @@ function runAntigravityAcp(prompt) {
 					if (u.sessionUpdate === 'agent_message_chunk') {
 						const chunk = typeof u.content?.text === 'string' ? u.content.text : (typeof u.text === 'string' ? u.text : '')
 						if (chunk) assistantText += chunk
+						delivered = hasResultSinceAsync()
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call') {
 						turns++
@@ -818,12 +820,14 @@ function runAntigravityAcp(prompt) {
 							sawAsyncTool = true
 							lastAsyncIdx = assistantText.length
 						}
+						delivered = false
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call_update') {
 						lastTool = u.title || u.toolCall?.title || lastTool
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'agent_thought_chunk') {
 						if (turns === 0) lastTool = 'thinking'
+						delivered = false
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'usage_update') {
 						if (waitingAsync) armAsyncTimers(true)
@@ -898,7 +902,7 @@ function runAntigravityAcp(prompt) {
 		// ACP takes one prompt at a time: cancel the turn, then prompt the same session.
 		turn = {
 			notify: (text) => {
-				if (!prompted || settled) return false
+				if (!prompted || settled || delivered) return false
 				notice = text
 				send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })
 				if (waitingAsync) askNotice().catch(failAcp) // no prompt is open that would answer
@@ -1002,6 +1006,7 @@ function runHarness(prompt, resumeSessionId = null) {
 		let lastActivity = Date.now()
 		let stuckNoted = false
 		let sessionSaved = false
+		let delivered = false // the turn's successful result is in: only its exit is still to come
 		let notice = null // { text, sessionId } once this turn is stopped to give it a notice
 		let finished = false
 
@@ -1024,7 +1029,13 @@ function runHarness(prompt, resumeSessionId = null) {
 					if (ev.type === 'assistant' || ev.type === 'user') turns++
 					const tool = ev.message?.content?.find?.((c) => c.type === 'tool_use')?.name
 					if (tool) lastTool = tool
-					if (ev.type === 'result') resultEvent = ev
+					// A turn that works on after a result starts with `init`; other system events
+					// are bookkeeping, e.g. of the background shells ended at the exit.
+					if (ev.type === 'assistant' || ev.type === 'user' || ev.subtype === 'init') delivered = false
+					if (ev.type === 'result') {
+						resultEvent = ev
+						delivered = classifyResult(ev).ok
+					}
 				} catch {}
 			}
 		})
@@ -1053,15 +1064,16 @@ function runHarness(prompt, resumeSessionId = null) {
 			clearInterval(reporter)
 			child = null
 			// Stopped for the notice, unless it had just finished or the limit came first.
-			const resume = notice && turn === self && payload.code !== 0
-			resolvePromise(resume ? runHarness(notice.text, notice.sessionId) : payload)
+			const stopped = notice && turn === self && payload.code !== 0
+			if (stopped && !delivered) return resolvePromise(runHarness(notice.text, notice.sessionId))
+			resolvePromise(stopped ? { ...payload, code: 0 } : payload) // our signal, not a failure
 		}
 		// `claude -p` reads its prompt until stdin closes and takes nothing after that:
 		// stop the turn, then resume the same session with the notice as its prompt.
 		const self = (turn = {
 			notify: (text) => {
 				const sessionId = sessionSaved ? readSavedSessionId() : null
-				if (finished || !sessionId) return false
+				if (finished || delivered || !sessionId) return false
 				notice = { text, sessionId }
 				stopChild(proc, () => finish({ code: null, resultEvent, err }))
 				return true

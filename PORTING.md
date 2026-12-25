@@ -162,7 +162,8 @@ stop above, the runner tells the agent once to push, write its result file and
 finish. `claude -p` (also on the codex and grok routes) takes no message during a
 turn, so its turn is stopped and the same session resumed with the notice.
 Antigravity gets `session/cancel` and then the notice as a new prompt in the same
-session; if it ignores the cancel, only the stop is left. A harness started later
+session; if it ignores the cancel, only the stop is left. A turn that has delivered
+its successful result and only has to exit gets no notice. A harness started later
 than that has the notice in its prompt. Without `created_at` or `TTL_SECONDS`
 there is no notice, and only the scheduled power-off counts. A task without a
 `repo` gets the notice but is not stopped.

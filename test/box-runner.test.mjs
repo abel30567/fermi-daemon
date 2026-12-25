@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import http from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { ROOT, assertFakeHarness } from './run-worker.mjs'
@@ -1779,6 +1779,100 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
       assertObeyed(r)
       assert.deepEqual(r.turns.map((t) => [t.method, t.sessionId]), [['session/prompt', 's1'], ['session/cancel', 's1'], ['session/prompt', 's1']])
     })
+
+  // Delivers its result at once and exits (or, on antigravity, answers the prompt) `late` ms
+  // after the start. A turn with the notice fails, or answers anew with `resumes`.
+  const RESULT_IN = `fs.mkdirSync('artifacts', { recursive: true })
+fs.writeFileSync('${RESULT}', 'original file')`
+  const lateClaude = ({ late, after = '', onTerm = '', resumes = false }) => stub('claude', `
+const prompt = fs.readFileSync(0, 'utf8')
+log({ prompt })
+if (prompt.includes('TIME LIMIT NOTICE')) {
+  if (${resumes}) out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: notice answer' })
+  process.exit(${resumes} ? 0 : 1)
+}
+const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: original answer' })
+out({ type: 'system', subtype: 'init', session_id: 'session-151' })
+${RESULT_IN}
+${onTerm || 'result()'}
+${after}
+setTimeout(() => process.exit(0), ${late})`)
+  const lateAcp = ({ late, after = '', onCancel = '' }) => stub('antigravity', `
+let open
+require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method, params } = JSON.parse(l)
+  const update = (update) => out({ jsonrpc: '2.0', method: 'session/update', params: { update } })
+  const reply = (result) => out({ jsonrpc: '2.0', id, result })
+  const result = () => update({ sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: original answer' } })
+  if (method === 'session/cancel') {
+    log({ method })
+    ${onCancel}
+    return
+  }
+  if (method !== 'session/prompt') return reply(method === 'session/new' ? { sessionId: 's1' } : {})
+  log({ prompt: params.prompt[0].text })
+  if (params.prompt[0].text.includes('TIME LIMIT NOTICE')) process.exit(1)
+  ${RESULT_IN}
+  open = id
+  ${onCancel ? '' : 'result()'}
+  ${after}
+  setTimeout(() => reply({ stopReason: 'end_turn' }), ${late})
+})`)
+  const assertOriginal = (r) => {
+    assert.equal(r.completes.length, 1, r.out)
+    assert.equal(r.completes[0].status, 'done', r.completes[0].result)
+    assert.equal(r.completes[0].result, 'original answer')
+    assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, 'original file')
+    assert.equal(r.turns.filter((t) => t.prompt).length, 1, 'not resumed')
+  }
+  // As the real CLI does when it ends a background shell before its exit.
+  const BOOKKEEPING = `out({ type: 'system', subtype: 'task_notification', status: 'stopped' })`
+
+  for (const [what, env] of [
+    ['claude', () => ({ CLAUDE_BIN: lateClaude({ late: 5000, resumes: true }) })],
+    ['claude, a resume would fail', () => ({ CLAUDE_BIN: lateClaude({ late: 5000 }) })],
+    ['claude, system events after the result', () => ({ CLAUDE_BIN: lateClaude({ late: 5000, after: BOOKKEEPING }) })],
+    ['antigravity', () => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 5000 }) })],
+  ])
+    test(`${what}: a turn that exits late after its successful result gets no notice and keeps its answer`, async () => {
+      const r = await run(limitIn(23_000, env()))
+      assertOriginal(r)
+      assert.equal(notices(r).length, 0)
+    })
+
+  test('claude: a notice that meets the successful result does not resume the turn', async () => {
+    const onTerm = `process.on('SIGTERM', () => (result(), setTimeout(() => process.exit(143), 100)))`
+    // bwrap ends the harness before it sees the signal: this one only execs it.
+    const bwrap = join(realpathSync(mkdtempSync(join(tmpdir(), 'i151-'))), 'bwrap')
+    writeFileSync(bwrap, '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\n[ $# -gt 0 ] || exit 0\nshift\nexec "$@"\n', { mode: 0o755 })
+    const r = await run(limitIn(23_000, { PATH: `${dirname(bwrap)}:${process.env.PATH}`, CLAUDE_BIN: lateClaude({ late: 20_000, onTerm }) }))
+    assertOriginal(r)
+    assert.equal(notices(r).length, 1)
+  })
+
+  test('antigravity: a cancel that meets the finished turn does not prompt again', async () => {
+    const onCancel = `result(); out({ jsonrpc: '2.0', id: open, result: { stopReason: 'end_turn' } })`
+    const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 20_000, onCancel }) }))
+    assertOriginal(r)
+    assert.equal(notices(r).length, 1)
+  })
+
+  for (const [what, after] of [
+    ['a new init', `result(); out({ type: 'system', subtype: 'init', session_id: 'session-151' })`],
+    ['a failed result', `out({ type: 'result', is_error: true, result: 'API Error' })`],
+  ])
+    test(`claude: a turn whose result is followed by ${what} still gets the notice`, async () => {
+      const r = await run(limitIn(23_000, { CLAUDE_BIN: lateClaude({ late: 5000, after }) }))
+      assert.equal(notices(r).length, 1)
+      assert.equal(r.turns.length, 2)
+    })
+
+  test('antigravity: a turn that works on after its RESULT line still gets the notice', async () => {
+    const after = `update({ sessionUpdate: 'tool_call', title: 'shell' })`
+    const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 5000, after }) }))
+    assert.equal(notices(r).length, 1)
+    assert.equal(r.turns[1].method, 'session/cancel')
+  })
 
   // A clone with an uncommitted file. The scheduled power-off is 5 minutes after the limit, as on AWS.
   const withWork = (limit) => {
