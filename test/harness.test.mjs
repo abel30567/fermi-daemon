@@ -8,7 +8,7 @@ import { once } from 'node:events'
 import http from 'node:http'
 import { loadHarness, bareToolName } from '../harness/index.mjs'
 import * as claudeCode from '../harness/claude-code.mjs'
-import { ROOT, runWorker, sim, guardHarness, control } from './run-worker.mjs'
+import { ROOT, runWorker, parseRecords, sim, guardHarness, control } from './run-worker.mjs'
 
 const { normalizeEvent, startSession, runOnce } = guardHarness(claudeCode)
 
@@ -16,8 +16,7 @@ const FAKE = join(ROOT, 'test/fixtures/fake-claude.mjs')
 const STREAM = join(ROOT, 'test/fixtures/claude-stream.jsonl')
 const GOLDEN = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/claude-stream.events.golden.json'), 'utf8'))
 const SUCCESS = { type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'done', terminal_reason: 'completed' }
-const records = (dir) =>
-  readFileSync(join(dir, 'turns.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+const records = (dir) => parseRecords(readFileSync(join(dir, 'turns.log'), 'utf8'))
 const tmp = () => mkdtempSync(join(tmpdir(), 'dmn3-'))
 const script = (path, body) => {
   writeFileSync(path, `#!/bin/bash\n${body}\n`)
@@ -42,6 +41,53 @@ const TODAY_WARM_ARGV = [
   '--append-system-prompt', 'test prompt\n',
   '--allowedTools', 'Bash,mcp__claude_ai_Fermi,mcp__playwright,mcp__claude_ai_Google_Calendar',
 ]
+
+describe('DMN-72: a turns.log read mid-write or a failing act cannot hang the tests', () => {
+  // A worker that writes `text` to turns.log and then stays up until it is stopped.
+  const writer = (text) => {
+    const path = join(tmp(), 'worker.mjs')
+    writeFileSync(path, `import { writeFileSync } from 'node:fs'
+writeFileSync(process.env.FAKE_DIR + '/turns.log', ${JSON.stringify(text)})
+console.log('written')
+setInterval(() => {}, 1000)
+`)
+    return path
+  }
+  const written = ({ log }) => until(() => log().includes('written'), 20_000)
+  const run = (text) => runWorker({ result: SUCCESS, durationMs: 0, worker: writer(text), act: written })
+
+  test('records() leaves out a half-written last line; a wrong complete line throws', () => {
+    const dir = tmp()
+    const read = (text) => (writeFileSync(join(dir, 'turns.log'), text), records(dir))
+    assert.deepEqual(read(''), [])
+    assert.deepEqual(read('{"kind":"sp'), [])
+    assert.deepEqual(read('{"a":1}\n{"b":'), [{ a: 1 }])
+    assert.deepEqual(read('{"a":1}\n{"b":2}\n'), [{ a: 1 }, { b: 2 }])
+    assert.throws(() => read('{"a":1}\n{"b":\n'), SyntaxError)
+    assert.throws(() => read('{"a":\n{"b":2}\n'), SyntaxError)
+  })
+
+  test('runWorker leaves out a half-written last line; a wrong complete line rejects', async () => {
+    assert.deepEqual((await run('{"a":1}\n{"b":')).events, [{ a: 1 }])
+    await assert.rejects(run('{"a":1}\n{"b":\n'), SyntaxError)
+  })
+
+  test('runWorker stops the worker when act rejects, and passes the error on', async (t) => {
+    let pid
+    t.after(() => {
+      try {
+        process.kill(pid, 'SIGKILL') // only still there when the test failed
+      } catch {}
+    })
+    const act = async (ctx) => {
+      pid = ctx.pid
+      await written(ctx)
+      throw new Error('act failed')
+    }
+    await assert.rejects(runWorker({ result: SUCCESS, durationMs: 0, worker: writer(''), act }), /act failed/)
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  })
+})
 
 describe('AC1: HARNESS unset spawns claude with today\'s argv', { concurrency: true }, () => {
   // Stop the worker once the harness has spawned, not after a fixed time.
