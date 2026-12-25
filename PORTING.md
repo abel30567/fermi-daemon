@@ -164,12 +164,17 @@ turn, so its turn is stopped and the same session resumed with the notice.
 Antigravity gets `session/cancel` and then the notice as a new prompt in the same
 session; if it ignores the cancel, only the stop is left. A successful result holds
 the notice back for 10 s, so that the harness can exit; one still there then (it
-waits for a background build, say) gets it. If that notice turn fails, gives no
-result or has to be stopped, the run ends as done with the answer and the
-`./artifacts` delivered before it. A harness started later than that has the notice
-in its prompt. Without `created_at` or `TTL_SECONDS` there is no notice, and only
-the scheduled power-off counts. A task without a `repo` gets the notice but is not
-stopped, except to report a kept answer.
+waits for a background build, say) gets it. A harness started later than that has
+the notice in its prompt. Without `created_at` or `TTL_SECONDS` there is no notice,
+and only the scheduled power-off counts. A task without a `repo` gets the notice but
+is not stopped, except to report an answer it has given.
+
+Outcome of a run that got the notice, the same on all routes: its answer is the last
+successful, non-empty result of any turn, also of a turn that is still alive at the
+stop. If no work followed that answer, the run is done, however its process ended;
+if work followed and failed or was stopped, the run is failed. `./artifacts` is
+uploaded as it is on disk. If the notice turn did not end normally, the unpushed work
+of a `repo` task is saved as above, whatever the status, and the result names it.
 
 Bake into the AMI:
 - Node 20+, git, the Claude Code CLI (plus `claude login` state or an

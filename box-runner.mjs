@@ -11,7 +11,7 @@
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, cpSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
@@ -654,6 +654,7 @@ function runAntigravityAcp(prompt) {
 		let notice = null
 		let resultAt = 0 // when the RESULT: line came, 0 if a tool call or thought came after it
 		let recent = '\n' // the end of the text since then: enough to find a RESULT: line split over chunks
+		let said = '' // all of the text since then
 		const pending = new Map()
 
 		const reporter = setInterval(() => {
@@ -696,27 +697,25 @@ function runAntigravityAcp(prompt) {
 
 		const finishSuccess = (stopReason, endedBy = 'harness-exit') => {
 			const ok = stopReason === 'end_turn' || stopReason === 'stop_sequence'
-			finish({
-				code: ok ? 0 : 1,
-				resultEvent: {
-					type: 'result',
-					subtype: ok ? 'success' : 'error',
-					is_error: !ok,
-					api_error_status: null,
-					result: assistantText.trim() || (ok ? '' : `antigravity stopped: ${stopReason}`),
-					total_cost_usd: 0,
-					stop_reason: stopReason,
-				},
-				err,
-				endedBy,
-			})
+			const resultEvent = {
+				type: 'result',
+				subtype: ok ? 'success' : 'error',
+				is_error: !ok,
+				api_error_status: null,
+				result: assistantText.trim() || (ok ? '' : `antigravity stopped: ${stopReason}`),
+				total_cost_usd: 0,
+				stop_reason: stopReason,
+			}
+			if (!resultAt) noteResult(resultEvent) // an answer without a RESULT: line
+			finish({ code: ok ? 0 : 1, resultEvent, err, endedBy })
 		}
 
 		const hasResultSinceAsync = () => /(?:^|\n)RESULT:\s*\S/.test(assistantText.slice(lastAsyncIdx))
 
-		const workedOn = () => {
+		const nextStep = () => {
 			resultAt = 0
 			recent = '\n'
+			said = ''
 		}
 
 		const armAsyncTimers = (immediateSettle = false) => {
@@ -817,8 +816,13 @@ function runAntigravityAcp(prompt) {
 					if (u.sessionUpdate === 'agent_message_chunk') {
 						const chunk = typeof u.content?.text === 'string' ? u.content.text : (typeof u.text === 'string' ? u.text : '')
 						if (chunk) assistantText += chunk
+						said += chunk
 						recent += chunk
 						if (!resultAt && recent.includes('\nRESULT:')) resultAt = Date.now()
+						if (resultAt) {
+							answer = { type: 'result', subtype: 'success', is_error: false, result: said, total_cost_usd: 0 }
+							worked = false
+						} else if (chunk) worked = true
 						recent = recent.slice(-7)
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call') {
@@ -828,14 +832,16 @@ function runAntigravityAcp(prompt) {
 							sawAsyncTool = true
 							lastAsyncIdx = assistantText.length
 						}
-						workedOn()
+						nextStep()
+						worked = true
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call_update') {
 						lastTool = u.title || u.toolCall?.title || lastTool
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'agent_thought_chunk') {
 						if (turns === 0) lastTool = 'thinking'
-						workedOn()
+						nextStep()
+						worked = true
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'usage_update') {
 						if (waitingAsync) armAsyncTimers(true)
@@ -904,7 +910,7 @@ function runAntigravityAcp(prompt) {
 			sawAsyncTool = false
 			lastAsyncIdx = 0
 			assistantText = ''
-			workedOn()
+			nextStep()
 			return ask(notice)
 		}
 
@@ -912,9 +918,8 @@ function runAntigravityAcp(prompt) {
 		turn = {
 			notify: (text) => {
 				if (!prompted || settled || Date.now() - resultAt < RESULT_EXIT_MS) return false
-				if (resultAt) keepDelivered({ type: 'result', subtype: 'success', is_error: false, result: assistantText.trim(), total_cost_usd: 0 })
 				notice = text
-				workedOn() // only a RESULT: line after the cancel says that the turn finished
+				nextStep() // only a RESULT: line after the cancel says that the turn finished
 				send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })
 				if (waitingAsync) askNotice().catch(failAcp) // no prompt is open that would answer
 				return true
@@ -1018,6 +1023,7 @@ function runHarness(prompt, resumeSessionId = null) {
 		let stuckNoted = false
 		let sessionSaved = false
 		let resultAt = 0 // when the last successful result came, 0 if the turn worked on after it
+		let inits = 0
 		let notice = null // { text, sessionId } once this turn is stopped to give it a notice
 		let finished = false
 
@@ -1040,10 +1046,15 @@ function runHarness(prompt, resumeSessionId = null) {
 					if (ev.type === 'assistant' || ev.type === 'user') turns++
 					const tool = ev.message?.content?.find?.((c) => c.type === 'tool_use')?.name
 					if (tool) lastTool = tool
-					// A turn that works on after a result starts with `init`; other system events
-					// are bookkeeping, e.g. of the background shells ended at the exit.
-					if (ev.type === 'assistant' || ev.type === 'user' || ev.subtype === 'init') resultAt = 0
+					// Work: a message (the CLI words an API error as a `<synthetic>` one), or an `init`
+					// after the one each process starts with. Other system events are bookkeeping,
+					// e.g. of the background shells ended at the exit.
+					if ((ev.type === 'assistant' && ev.message?.model !== '<synthetic>') || ev.type === 'user' || (ev.subtype === 'init' && inits++)) {
+						resultAt = 0
+						worked = true
+					}
 					if (ev.type === 'result') {
+						noteResult(ev)
 						resultEvent = ev
 						resultAt = classifyResult(ev).ok ? Date.now() : 0
 					}
@@ -1074,8 +1085,8 @@ function runHarness(prompt, resumeSessionId = null) {
 			finished = true
 			clearInterval(reporter)
 			child = null
-			// Stopped for the notice, unless the limit came first. What the harness says after
-			// our signal counts for nothing: the CLI then flushes the result of a turn still at work.
+			// Stopped for the notice, unless the limit came first. A result that came after our
+			// signal does not change that: the CLI then flushes the one of a turn still at work.
 			resolvePromise(notice && turn === self ? runHarness(notice.text, notice.sessionId) : payload)
 		}
 		// `claude -p` reads its prompt until stdin closes and takes nothing after that:
@@ -1084,7 +1095,6 @@ function runHarness(prompt, resumeSessionId = null) {
 			notify: (text) => {
 				const sessionId = sessionSaved ? readSavedSessionId() : null
 				if (finished || !sessionId || Date.now() - resultAt < RESULT_EXIT_MS) return false
-				if (resultEvent && classifyResult(resultEvent).ok) keepDelivered(resultEvent)
 				notice = { text, sessionId }
 				stopChild(proc, () => finish({ code: null, resultEvent, err }))
 				return true
@@ -1232,7 +1242,7 @@ function proofArgv(cmd) {
 	return argv.length ? argv : null
 }
 
-function localProofFailure(payload) {
+function localProofFailure(payload, timeout = 10 * 60_000) {
 	let contract
 	try {
 		contract = JSON.parse(payload.proof_contract)
@@ -1254,7 +1264,7 @@ function localProofFailure(payload) {
 			return null
 		}
 		try {
-			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout: 10 * 60_000, stdio: 'pipe' })
+			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout, stdio: 'pipe' })
 			if ((contract.expect_exit ?? 0) !== 0) return `'${contract.cmd}' exited 0, contract expects ${contract.expect_exit}`
 		} catch (e) {
 			if ((contract.expect_exit ?? 0) === 0)
@@ -1428,55 +1438,29 @@ const SECRET_SHAPE =
 
 let agentLimit = null // when the agent's time limit ends (epoch ms), null if unknown
 let noticed = false // the agent was told that its time is nearly up
-let kept = null // { resultEvent, files } a turn delivered before it was stopped for the notice
+let answer = null // the last successful, non-empty result event of the run, from any of its turns
+let worked = true // there is no answer yet, or the agent worked on after it
 
 // After a successful result the harness gets this long to exit before the notice. One that
 // is still there then waits, e.g. for a background build, and will work again.
 const RESULT_EXIT_MS = 10_000
 
-/** Keep a delivered answer and a copy of ./artifacts, in case the notice turn fails. */
-function keepDelivered(resultEvent) {
-	kept = { resultEvent, files: null }
-	const artifacts = join(WORKDIR, 'artifacts')
-	if (!existsSync(artifacts)) return
-	try {
-		kept.files = mkdtempSync(join(WORKDIR, '.fermi-kept-'))
-		const filter = (f) => ((st) => st.isFile() || st.isDirectory() || st.isSymbolicLink())(lstatSync(f))
-		cpSync(artifacts, join(kept.files, 'artifacts'), { recursive: true, verbatimSymlinks: true, filter })
-	} catch (e) {
-		log('artifacts not kept:', String(e?.code ?? e))
-		dropKeptFiles(kept.files)
-		kept.files = null
-	}
+function noteResult(ev) {
+	if (!classifyResult(ev).ok || !String(ev.result ?? '').trim()) return
+	answer = ev
+	worked = false
 }
 
-function dropKeptFiles(files) {
-	try {
-		if (files) rmSync(files, { recursive: true, force: true })
-	} catch {}
-}
-
-/** The outcome of a run: its own, or what was delivered before the notice if the notice turn
- *  failed, gave no result or had to be stopped. */
+/** The outcome of a run. Once the agent got the notice, the order of its events decides, not
+ *  how its process ended: an answer with no work after it stands. `unfinished`: the notice
+ *  turn did not end normally, so its unpushed work is saved whatever the status. */
 function settleRun(r) {
-	if (!kept) return r
-	const { resultEvent, files } = kept
-	kept = null
-	const answered = !r.timeLimit && r.code === 0 && classifyResult(r.resultEvent).ok && String(r.resultEvent?.result ?? '').trim()
-	if (!answered) {
-		log(`the notice turn gave no result (code ${r.code}): keeping the answer delivered before it`)
-		r = { code: 0, resultEvent, err: '' }
-		try {
-			if (files && existsSync(join(files, 'artifacts'))) {
-				rmSync(join(WORKDIR, 'artifacts'), { recursive: true, force: true })
-				renameSync(join(files, 'artifacts'), join(WORKDIR, 'artifacts'))
-			}
-		} catch (e) {
-			log('kept artifacts not restored:', String(e?.code ?? e))
-		}
-	}
-	dropKeptFiles(files)
-	return r
+	const code = r.timeLimit ? r.code || 1 : r.code // stopped by us, whatever its exit code
+	if (!noticed) return { ...r, code }
+	const failed = code !== 0 || (r.resultEvent && !classifyResult(r.resultEvent).ok)
+	const unfinished = failed || worked || !r.resultEvent
+	if (failed && worked) return { ...r, code: code || 1, unfinished }
+	return { ...r, code: 0, resultEvent: answer ?? r.resultEvent, unfinished }
 }
 
 /** The gateway's clean-up job ends the agent and its box at its first run after the agent's
@@ -2004,9 +1988,9 @@ function stopChild(proc, giveUp) {
 }
 
 /** runHarness with an eye on the time limit: one notice to the agent LIMIT_NOTICE_MS before
- *  the stop, and the stop itself, LIMIT_LEAD_MS before the limit, for a repo task or to save
- *  a kept answer. After the limit the box is ended from outside, and a run still going then
- *  loses its work. */
+ *  the stop, and the stop itself, LIMIT_LEAD_MS before the limit, for a repo task or to report
+ *  an answer given before that. After the limit the box is ended from outside, and a run still
+ *  going then loses its work. */
 function runHarnessUntilLimit(payload, prompt, ...args) {
 	const noticeDue = (left) => left !== null && left <= LIMIT_LEAD_MS + LIMIT_NOTICE_MS
 	const atStart = agentTimeLeftMs()
@@ -2015,12 +1999,14 @@ function runHarnessUntilLimit(payload, prompt, ...args) {
 		noticed = true
 		prompt += `\n\n${limitNotice(atStart)}`
 	}
+	answer = null
+	worked = true
 	const run = runHarness(prompt, ...args)
 	if (!payload.repo && agentLimit === null) return run
 	return new Promise((resolvePromise, reject) => {
 		let timeLimit = null // which limit the harness was stopped for
 		const timer = setInterval(() => {
-			const rem = payload.repo || kept ? timeLeftMs() : null
+			const rem = payload.repo || (noticed && answer) ? timeLeftMs() : null
 			const left = agentTimeLeftMs()
 			if (!noticed && noticeDue(left) && left > LIMIT_LEAD_MS && turn.notify(limitNotice(left))) {
 				noticed = true
@@ -2205,15 +2191,16 @@ async function main() {
 			// antigravity reports the level its session confirms (runAntigravityAcp).
 			if (missionEffort && ROUTE === 'claude') await reportEffort(missionEffort, 'claude --effort')
 			saveState({ phase: 'harness', ...memSample() })
-			let { code, resultEvent, err, endedBy = 'harness-exit', timeLimit } = await runHarnessUntilLimit(payload, buildPrompt(payload, followups, sessions, resumed), resumeSid)
+			let { code, resultEvent, err, endedBy = 'harness-exit', timeLimit, unfinished } = await runHarnessUntilLimit(payload, buildPrompt(payload, followups, sessions, resumed), resumeSid)
 			// One corrective rerun when the harness claims success but the proof
 			// contract mechanically fails locally — honest agents self-correct
 			// here instead of being refused at /box/complete.
-			if (timeLimit) code ||= 1 // stopped by us, whatever its exit code
 			if (code === 0) {
 				ensureRepoDiffArtifact(payload)
-				const proofFail = localProofFailure(payload)
-				if (proofFail) {
+				// Stopped at the limit: a proof command must leave time to save, and none is left for a rerun.
+				const proofFail = localProofFailure(payload, timeLimit ? LIMIT_LEAD_MS / 6 : undefined)
+				if (proofFail && timeLimit) code = 1
+				else if (proofFail) {
 					log(`proof self-check failed (${proofFail}); corrective rerun`)
 					const now = memSample()
 					const reason = formatReason({ path: 'proof-rerun', exit: code, oom: oomHit(state.oomKills, now.oomKills), before: state.availMb, now: now.availMb, during: 'harness', extra: [`ended_by=${endedBy}`] })
@@ -2223,10 +2210,11 @@ async function main() {
 						payload,
 						buildPrompt(payload, [...followups, `Your previous attempt did not satisfy the proof contract: ${proofFail}. Fix the work so the contract passes, then finish.`], sessions, resumed),
 					)
-					code = rerun.timeLimit ? rerun.code || 1 : rerun.code
+					code = rerun.code
 					resultEvent = rerun.resultEvent
 					err = rerun.err
 					timeLimit = rerun.timeLimit
+					unfinished = rerun.unfinished
 					if (code === 0) ensureRepoDiffArtifact(payload)
 					const stillFailing = code === 0 ? localProofFailure(payload) : null
 					if (stillFailing) {
@@ -2253,7 +2241,7 @@ async function main() {
 				} catch {}
 			}
 			saveState({ phase: 'finish' })
-			const saved = code === 0 ? '' : await saveUnpushedWork(payload)
+			const saved = code === 0 && !unfinished ? '' : await saveUnpushedWork(payload)
 			const rem = (code !== 0 || noticed) && payload.repo ? timeLeftMs() : null
 			await uploadArtifacts(proofFileName(payload), rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS)
 			// Inference cost from the stream-json result event (total_cost_usd).
@@ -2265,10 +2253,12 @@ async function main() {
 			let failDetail = harnessFailureDetail(code, resultEvent, err, saved)
 			if (timeLimit && !failDetail.startsWith('harness api_error'))
 				failDetail = [`box time limit: harness stopped ${Math.round(LIMIT_LEAD_MS / 1000)}s before the ${timeLimit}`, ...(saved ? [saved] : [])].join(' | ')
+			let doneText = extractResult(resultEvent)
+			if (doneText && saved) doneText = `${doneText.slice(0, Math.max(100, 497 - saved.length))} | ${saved}`
 			const completion = await api('/box/complete', {
 				task_id: poll.task.id,
 				status,
-				result: code === 0 ? extractResult(resultEvent) || failDetail : failDetail,
+				result: code === 0 ? doneText || failDetail : failDetail,
 				inference_cost_usd: inferenceCost,
 			}, 2).catch((e) => (log('complete failed:', String(e)), null))
 			if (completion?.error === 'proof_unverified') {
