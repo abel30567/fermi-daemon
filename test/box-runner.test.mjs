@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import http from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { ROOT, assertFakeHarness } from './run-worker.mjs'
@@ -19,7 +19,7 @@ const FAKE = join(ROOT, 'test/fixtures/fake-claude-once.mjs')
 // A `slow` harness stalls until the gateway gets a stuck note.
 // `home` reuses an earlier run's home (a restarted runner), `onCall(call, child)`
 // sees each gateway call, `gateway(url, res, polls, call)` may answer one itself (true).
-async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup, resumed, home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-'))), onCall, gateway } = {}) {
+async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, created_at, setup, resumed, home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-'))), onCall, gateway } = {}) {
   const work = join(home, 'work')
   mkdirSync(work, { recursive: true })
   setup?.(work)
@@ -42,7 +42,7 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
       if (req.url === '/box/inference-auth') return reply({ ok: true, secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'tok', CPA_API_KEY: 'cpa', AGY_ACP_TOKEN: JSON.stringify({ token: { refresh_token: 'fake-agy-refresh' }, auth_method: 'oauth-personal' }) }, versions: { AGY_ACP_TOKEN: 7, CPA_AUTH_CODEX: 3 } })
       if (req.url === '/box/inference-auth/update') return reply({ ok: true, updated: Object.keys(calls.at(-1).body.secrets ?? {}), versions: { AGY_ACP_TOKEN: 8 } })
       if (req.url === '/box/poll')
-        return reply(polls++ ? {} : { ...(resumed && { resumed }), task: { id: 't1', payload: JSON.stringify(payload), ...(envelope && { envelope }) } })
+        return reply(polls++ ? {} : { ...(resumed && { resumed }), task: { id: 't1', payload: JSON.stringify(payload), ...(envelope && { envelope }), ...(created_at && { created_at }) } })
       reply({ ok: true })
     })
   })
@@ -1680,6 +1680,360 @@ PATH='${process.env.PATH}' exec git "$@"
     const r = await runBox({ env: NO_LIMIT, payload, setup: o.setup, gateway })
     assert.equal(r.completes.length, 2, r.out)
     assert.match(r.completes[1].result, /^proof_unverified: target down \| unpushed work saved: /)
+  })
+})
+
+describe("ISSUE-151: a notice before the agent's time limit", () => {
+  const NO_POWER_OFF = '/nonexistent/scheduled'
+  const RESULT = 'artifacts/result.md'
+  const proof_contract = JSON.stringify({ kind: 'artifact', name: 'result.md' })
+  const payload = { prompt: 'do it', proof_contract, repo: 'o/r', branch: 'main' }
+  const NOTE = /^time limit notice sent to the agent, \d+s before its limit$/
+  const notices = (r) => r.notes.filter((n) => NOTE.test(n))
+
+  // Time limit in `left` ms: notice 20 s before it, stop 17 s before it.
+  const limitIn = (left, env = {}) => ({
+    created_at: Date.now() + left - 100_000,
+    env: { TTL_SECONDS: '100', LIMIT_LEAD_MS: '17000', LIMIT_NOTICE_MS: '3000', SYSTEMD_SHUTDOWN_FILE: NO_POWER_OFF, ...env },
+  })
+
+  // Both stubs work until they get the notice, then obey it (`obey`) or work on.
+  const stub = (name, code) => {
+    const bin = join(realpathSync(mkdtempSync(join(tmpdir(), 'i151-'))), name)
+    writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs')
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const log = (o) => fs.appendFileSync(process.env.FAKE_DIR + '/turns.log', JSON.stringify(o) + '\\n')
+const writeResult = () => (fs.mkdirSync('artifacts', { recursive: true }), fs.writeFileSync('${RESULT}', 'done: a, open: b'))
+setTimeout(() => process.exit(3), 30_000) // without a notice or a stop the test fails, not hangs
+${code}`)
+    chmodSync(bin, 0o755)
+    return bin
+  }
+  const claude = (obey) => stub('claude', `
+const prompt = fs.readFileSync(0, 'utf8')
+log({ argv: process.argv.slice(2), prompt })
+out({ type: 'system', subtype: 'init', session_id: 'session-151' })
+if (${obey} && prompt.includes('TIME LIMIT NOTICE')) {
+  writeResult()
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: a done, b open', total_cost_usd: 0.1 })
+  process.exitCode = 0
+  setTimeout(() => process.exit(), 50)
+}`)
+  // `cancel`: how it answers the open prompt after session/cancel; 'async' ends its turn at
+  // once with a subagent still running, so that no prompt is open.
+  const acp = (cancel) => stub('antigravity', `
+let open
+require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method, params } = JSON.parse(l)
+  const update = (update) => out({ jsonrpc: '2.0', method: 'session/update', params: { update } })
+  const reply = (result) => out({ jsonrpc: '2.0', id, result })
+  if (method === 'session/cancel') {
+    log({ method, sessionId: params.sessionId })
+    if ('${cancel}' === 'error') out({ jsonrpc: '2.0', id: open, error: { code: -32000, message: 'cancelled' } })
+    if ('${cancel}' === 'cancelled') out({ jsonrpc: '2.0', id: open, result: { stopReason: 'cancelled' } })
+    return
+  }
+  if (method !== 'session/prompt') return reply(method === 'session/new' ? { sessionId: 's1' } : {})
+  log({ method, sessionId: params.sessionId, prompt: params.prompt[0].text })
+  if (params.prompt[0].text.includes('TIME LIMIT NOTICE')) {
+    writeResult()
+    update({ sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: a done, b open' } })
+    return reply({ stopReason: 'end_turn' })
+  }
+  open = id
+  if ('${cancel}' === 'async') {
+    update({ sessionUpdate: 'tool_call', title: 'invoke_subagent' })
+    reply({ stopReason: 'end_turn' })
+  }
+})`)
+  const run = async (o) => {
+    const r = await runBox({ payload, ...o })
+    const log = join(r.home, 'turns.log')
+    return { ...r, turns: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [] }
+  }
+  const assertObeyed = (r) => {
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.completes.length, 1, r.out)
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.equal(r.completes[0].result, 'a done, b open')
+    assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, 'done: a, open: b')
+    assert.equal(notices(r).length, 1, r.notes.join('\n'))
+    assert.equal(r.turns.filter((t) => t.prompt?.includes('TIME LIMIT NOTICE')).length, 1, 'the notice arrives once')
+    for (const n of r.notes) assert.doesNotMatch(n, /^(runner restarted|restart reason:)/)
+    assert.equal(r.notes.filter((n) => n.startsWith('runner up')).length, 1)
+  }
+
+  for (const [what, p] of [['repo task', payload], ['task without a repo', { prompt: 'do it', proof_contract }]])
+    test(`claude, ${what}: the turn is stopped, the same session gets the notice once and ends as done`, async () => {
+      const r = await run({ ...limitIn(23_000, { CLAUDE_BIN: claude(true) }), payload: p })
+      assertObeyed(r)
+      assert.equal(r.turns.length, 2)
+      assert.equal(r.turns[0].argv.includes('--resume'), false)
+      assert.deepEqual(r.turns[1].argv, [...r.turns[0].argv, '--resume', 'session-151'])
+    })
+
+  for (const cancel of ['cancelled', 'error', 'async'])
+    test(`antigravity, turn ${cancel}: cancelled, then the notice once in the same session, ends as done`, async () => {
+      const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: acp(cancel) }))
+      assertObeyed(r)
+      assert.deepEqual(r.turns.map((t) => [t.method, t.sessionId]), [['session/prompt', 's1'], ['session/cancel', 's1'], ['session/prompt', 's1']])
+    })
+
+  // A clone with an uncommitted file. The scheduled power-off is 5 minutes after the limit, as on AWS.
+  const withWork = (limit) => {
+    const scheduled = join(mkdtempSync(join(tmpdir(), 'i151-')), 'scheduled')
+    writeFileSync(scheduled, `USEC=${(limit + 300_000) * 1000}\nMODE=poweroff\n`)
+    const setup = (work) => {
+      const git = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: join(work, 'repo') }).status, 0, a.join(' '))
+      mkdirSync(join(work, 'repo'))
+      git('init', '-q')
+      git('commit', '-q', '--allow-empty', '-m', 'base')
+      writeFileSync(join(work, 'repo', 'open.txt'), 'open work\n')
+    }
+    return { scheduled, setup }
+  }
+
+  // Delivers its result at once and exits (or, on antigravity, answers the prompt) `late` ms
+  // after the start. A turn with the notice runs `onNotice`.
+  const RESULT_IN = `fs.mkdirSync('artifacts', { recursive: true })
+fs.writeFileSync('${RESULT}', 'original file')`
+  const ANSWERS = `out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: notice answer' }); process.exit(0)`
+  const lateClaude = ({ late, after = '', onTerm = '', onNotice = 'process.exit(1)' }) => stub('claude', `
+const prompt = fs.readFileSync(0, 'utf8')
+log({ prompt })
+const notice = prompt.includes('TIME LIMIT NOTICE')
+const result = () => out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: original answer' })
+out({ type: 'system', subtype: 'init', session_id: 'session-151' })
+if (notice) { ${onNotice} }
+if (!notice) {
+  ${RESULT_IN}
+  ${onTerm || 'result()'}
+  ${after}
+  setTimeout(() => process.exit(0), ${late})
+}`)
+  const lateAcp = ({ late, after = '', onCancel = '', onNotice = 'process.exit(1)' }) => stub('antigravity', `
+let open
+require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method, params } = JSON.parse(l)
+  const update = (update) => out({ jsonrpc: '2.0', method: 'session/update', params: { update } })
+  const reply = (result) => out({ jsonrpc: '2.0', id, result })
+  const result = () => update({ sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: original answer' } })
+  if (method === 'session/cancel') {
+    log({ method })
+    ${onCancel}
+    return
+  }
+  if (method !== 'session/prompt') return reply(method === 'session/new' ? { sessionId: 's1' } : {})
+  log({ prompt: params.prompt[0].text })
+  if (params.prompt[0].text.includes('TIME LIMIT NOTICE')) { ${onNotice}; return }
+  ${RESULT_IN}
+  open = id
+  ${onCancel ? '' : 'result()'}
+  ${after}
+  setTimeout(() => reply({ stopReason: 'end_turn' }), ${late})
+})`)
+  const assertOriginal = (r, prompts = 1) => {
+    assert.equal(r.completes.length, 1, r.out)
+    assert.equal(r.completes[0].status, 'done', r.completes[0].result)
+    assert.equal(r.completes[0].result, 'original answer')
+    assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, 'original file')
+    assert.equal(r.turns.filter((t) => t.prompt).length, prompts)
+  }
+  // As the real CLI does when it ends a background shell before its exit.
+  const BOOKKEEPING = `out({ type: 'system', subtype: 'task_notification', status: 'stopped' })`
+
+  for (const [what, env] of [
+    ['claude', () => ({ CLAUDE_BIN: lateClaude({ late: 5000, onNotice: ANSWERS }) })],
+    ['claude, a resume would fail', () => ({ CLAUDE_BIN: lateClaude({ late: 5000 }) })],
+    ['claude, system events after the result', () => ({ CLAUDE_BIN: lateClaude({ late: 5000, after: BOOKKEEPING }) })],
+    ['antigravity', () => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 5000 }) })],
+  ])
+    test(`${what}: a turn that exits late after its successful result gets no notice and keeps its answer`, async () => {
+      const r = await run(limitIn(23_000, env()))
+      assertOriginal(r)
+      assert.equal(notices(r).length, 0)
+    })
+
+  for (const [what, onNotice, answer] of [['its answer counts', ANSWERS, 'notice answer'], ['a failing resume leaves the flushed answer', 'process.exit(1)', 'original answer']])
+    test(`claude: a result flushed at our SIGTERM, the session is resumed: ${what}`, async () => {
+      const onTerm = `process.on('SIGTERM', () => (result(), setTimeout(() => process.exit(143), 100)))`
+      // bwrap ends the harness before it sees the signal: this one only execs it.
+      const bwrap = join(realpathSync(mkdtempSync(join(tmpdir(), 'i151-'))), 'bwrap')
+      writeFileSync(bwrap, '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\n[ $# -gt 0 ] || exit 0\nshift\nexec "$@"\n', { mode: 0o755 })
+      const r = await run(limitIn(23_000, { PATH: `${dirname(bwrap)}:${process.env.PATH}`, CLAUDE_BIN: lateClaude({ late: 20_000, onTerm, onNotice }) }))
+      assert.equal(r.completes[0].status, 'done', r.out)
+      assert.equal(r.completes[0].result, answer)
+      assert.equal(r.turns.length, 2)
+      assert.equal(notices(r).length, 1)
+    })
+
+  test('antigravity: a cancel that meets the finished turn does not prompt again', async () => {
+    const onCancel = `result(); out({ jsonrpc: '2.0', id: open, result: { stopReason: 'end_turn' } })`
+    const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 20_000, onCancel }) }))
+    assertOriginal(r)
+    assert.equal(notices(r).length, 1)
+  })
+
+  for (const [what, after] of [
+    ['a new init', `result(); out({ type: 'system', subtype: 'init', session_id: 'session-151' })`],
+    ['a failed result', `out({ type: 'result', is_error: true, result: 'API Error' })`],
+  ])
+    test(`claude: a turn whose result is followed by ${what} still gets the notice`, async () => {
+      const r = await run(limitIn(23_000, { CLAUDE_BIN: lateClaude({ late: 5000, after }) }))
+      assert.equal(notices(r).length, 1)
+      assert.equal(r.turns.length, 2)
+    })
+
+  test('antigravity: a turn that works on after its RESULT line still gets the notice', async () => {
+    const after = `update({ sessionUpdate: 'tool_call', title: 'shell' })`
+    const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 5000, after }) }))
+    assert.equal(notices(r).length, 1)
+    assert.equal(r.turns[1].method, 'session/cancel')
+  })
+
+  test('antigravity: an early RESULT line, then a tool call and more text, does not hold the notice back', async () => {
+    const after = `result(); update({ sessionUpdate: 'tool_call', title: 'shell' }); update({ sessionUpdate: 'agent_message_chunk', content: { text: 'step 2 runs' } })`
+    // The cancel is answered with end_turn: the early line does not make that a finished turn.
+    const onCancel = `out({ jsonrpc: '2.0', id: open, result: { stopReason: 'end_turn' } })`
+    const onNotice = `update({ sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: notice answer' } }); reply({ stopReason: 'end_turn' })`
+    const r = await run(limitIn(23_000, { ROUTE: 'antigravity', AGY_BIN: lateAcp({ late: 20_000, after, onCancel, onNotice }) }))
+    assert.equal(notices(r).length, 1)
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.equal(r.completes[0].result, 'notice answer')
+  })
+
+  // Still alive 10 s after its successful result. The notice is due 6 s after the start, the stop 20 s later.
+  describe('a harness that waits after its successful result', { concurrency: true }, () => {
+    const waiting = async (env, p = payload) => {
+      let resultAt
+      let noticeAt
+      const onCall = (c) => {
+        if (c.body.note?.startsWith('leased')) resultAt = Date.now() // the harness starts right after this
+        if (NOTE.test(c.body.note)) noticeAt = Date.now()
+      }
+      const r = await run({ ...limitIn(43_000, { LIMIT_NOTICE_MS: '20000', ...env }), payload: p, setup: withWork(0).setup, onCall })
+      assert.equal(notices(r).length, 1, r.out)
+      assert.ok(noticeAt - resultAt >= 10_000 && noticeAt - resultAt < 15_000, `notice after ${noticeAt - resultAt} ms`)
+      return r
+    }
+    const late = 60_000
+    const ANSWER_CANCEL = `out({ jsonrpc: '2.0', id: open, result: { stopReason: 'end_turn' } })`
+    const SPOIL = `fs.writeFileSync('${RESULT}', 'x'); fs.writeFileSync('artifacts/half.txt', 'x')`
+    const TEXT = `update({ sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: notice answer' } })`
+
+    for (const [what, env] of [
+      ['claude', () => ({ CLAUDE_BIN: lateClaude({ late, after: BOOKKEEPING, onNotice: ANSWERS }) })],
+      ['antigravity', () => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late, onCancel: ANSWER_CANCEL, after: 'result()', onNotice: `${TEXT}; reply({ stopReason: 'end_turn' })` })})],
+    ])
+      test(`${what}: gets the notice about 10 s after the result, and its answer to it counts`, async () => {
+        const r = await waiting(env())
+        assert.equal(r.completes[0].status, 'done', r.out)
+        assert.equal(r.completes[0].result, 'notice answer')
+        assert.equal(r.calls.some((c) => c.artifact === 'unpushed-work.patch'), false)
+      })
+
+    // The files are the ones on disk; the clone's open work is saved, and the result says so.
+    const assertSaved = (r, status, result, file) => {
+      assert.equal(r.completes.length, 1, r.out)
+      assert.equal(r.completes[0].status, status, r.completes[0].result)
+      const [head, saved] = r.completes[0].result.split(' | unpushed work saved: unpushed-work.patch ')
+      assert.match(head, result)
+      assert.ok(saved, r.completes[0].result)
+      assert.match(r.calls.find((c) => c.artifact === 'unpushed-work.patch').body, /\+open work/)
+      assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, file)
+    }
+    // As claude 2.1.332 resumes a session whose background shell was ended.
+    const INIT = `out({ type: 'system', subtype: 'init', session_id: 'session-151' })`
+    const RESUMED = `out({ type: 'result', subtype: 'success', is_error: false, result: '' }); ${INIT}`
+    const API_ERROR = `out({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 429' }] } }); out({ type: 'result', is_error: true, api_error_status: 429, result: 'API Error: 429' }); process.exit(1)`
+
+    for (const [what, env, p] of [
+      ['claude, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; process.exit(1)` }) })],
+      ['claude, exit 0 without a result', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; process.exit(0)` }) })],
+      ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${SPOIL}; ${RESUMED}; ${API_ERROR}` }) })],
+      ['claude, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: SPOIL }) })],
+      ['claude, no repo, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: SPOIL }) }), { prompt: 'do it', proof_contract }],
+      ['antigravity, exit 1', () => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late, onCancel: ANSWER_CANCEL, after: 'result()', onNotice: `${SPOIL}; process.exit(1)` }) })],
+    ])
+      test(`${what}: a notice turn that fails before any work leaves the earlier answer`, async () => {
+        const r = await waiting(env(), p)
+        if (!p) return assertSaved(r, 'done', /^original answer$/, 'x')
+        assert.deepEqual([r.completes[0].status, r.completes[0].result], ['done', 'original answer'])
+      })
+
+    const WORK = `fs.writeFileSync('${RESULT}', 'half'); out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash' }] } })`
+    const ACP_WORK = `fs.writeFileSync('${RESULT}', 'half'); update({ sessionUpdate: 'tool_call', title: 'shell' })`
+    const acpEnv = (onNotice) => ({ ROUTE: 'antigravity', AGY_BIN: lateAcp({ late, onCancel: ANSWER_CANCEL, after: 'result()', onNotice }) })
+    const LIMIT = /^box time limit: harness stopped 17s before the agent's time limit$/
+    for (const [what, env, result] of [
+      ['claude, stopped at the limit', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: WORK }) }), LIMIT],
+      ['claude, an API error', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${WORK}; ${API_ERROR}` }) }), /^harness api_error 429: /],
+      ['claude, woken after its answer, exit 1', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `fs.writeFileSync('${RESULT}', 'half'); result(); ${INIT}; console.error('boom'); process.exitCode = 1; setTimeout(() => process.exit(), 50)` }) }), /^harness exited 1: boom$/],
+      ['antigravity, stopped at the limit', () => acpEnv(ACP_WORK), LIMIT],
+    ])
+      test(`${what}: a notice turn that worked on and then failed makes the run failed, its work saved`, async () => {
+        assertSaved(await waiting(env()), 'failed', result, 'half')
+      })
+
+    const FINAL = `fs.writeFileSync('${RESULT}', 'final file')`
+    for (const [what, env] of [
+      ['claude', () => ({ CLAUDE_BIN: lateClaude({ late, onNotice: `${WORK}; ${FINAL}; out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: notice answer' })` }) })],
+      ['antigravity', () => acpEnv(`${ACP_WORK}; ${FINAL}; ${TEXT}`)],
+    ])
+      test(`${what}: a notice turn that answers but stays alive until the stop is done, with its own answer and files`, async () => {
+        assertSaved(await waiting(env()), 'done', /^notice answer$/, 'final file')
+      })
+  })
+
+  test('claude: told mid-command, a turn that answers and leaves a background command running is done', async () => {
+    const onNotice = `fs.mkdirSync('artifacts', { recursive: true }); fs.writeFileSync('${RESULT}', 'final file'); out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: notice answer' })`
+    const r = await run(limitIn(23_000, { CLAUDE_BIN: lateClaude({ late: 60_000, onTerm: ';', onNotice }) }))
+    assert.deepEqual([r.completes[0].status, r.completes[0].result], ['done', 'notice answer'], r.out)
+    assert.equal(r.calls.find((c) => c.artifact === 'result.md')?.body, 'final file')
+    assert.equal(notices(r).length, 1)
+  })
+
+  test('a run stopped at the limit whose answer misses its proof is failed, without a rerun', async () => {
+    const onNotice = `fs.rmSync('${RESULT}'); out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: notice answer' })`
+    const r = await run(limitIn(23_000, { CLAUDE_BIN: lateClaude({ late: 60_000, onTerm: ';', onNotice }) }))
+    assert.equal(r.completes[0].status, 'failed')
+    assert.match(r.completes[0].result, /^box time limit: /)
+    assert.equal(r.turns.length, 2)
+  })
+
+  for (const [route, env] of [['claude', () => ({ CLAUDE_BIN: claude(false) })], ['antigravity', () => ({ ROUTE: 'antigravity', AGY_BIN: acp('ignored') })]])
+    test(`${route} ignores the notice: stopped, its work saved and completed before the agent's limit, not the power-off`, async () => {
+      const o = limitIn(24_000, env())
+      const limit = o.created_at + 100_000
+      const { scheduled, setup } = withWork(limit)
+      let completedAt
+      const r = await run({ ...o, env: { ...o.env, SYSTEMD_SHUTDOWN_FILE: scheduled }, setup, onCall: (c) => c.path === '/box/complete' && (completedAt = Date.now()) })
+      assert.equal(r.completes.length, 1, r.out)
+      assert.equal(r.completes[0].status, 'failed')
+      assert.match(r.completes[0].result, /^box time limit: harness stopped 17s before the agent's time limit \| unpushed work saved: unpushed-work\.patch /)
+      assert.match(r.calls.find((c) => c.artifact === 'unpushed-work.patch').body, /\+open work/)
+      assert.ok(completedAt < limit, 'done before the clean-up job can act')
+      assert.equal(notices(r).length, 1, r.notes.join('\n'))
+    })
+
+  test('a run that ends before the notice makes the same calls as without a limit, done or failed', async () => {
+    const calls = (r) => r.calls.filter((c) => c.path !== '/box/heartbeat').map((c) => [c.path, c.artifact, c.body])
+    const free = { prompt: 'do it', proof_contract: 'free text', repo: 'o/r' }
+    for (const mode of ['success', 'crash']) {
+      const limited = await run({ mode, payload: free, created_at: Date.now(), env: { TTL_SECONDS: '3600', SYSTEMD_SHUTDOWN_FILE: NO_POWER_OFF } })
+      const plain = await run({ mode, payload: free, env: { SYSTEMD_SHUTDOWN_FILE: NO_POWER_OFF } })
+      assert.deepEqual(calls(limited), calls(plain))
+      assert.deepEqual(limited.spawns.map((s) => [s.argv.length, s.prompt.includes('TIME LIMIT NOTICE')]), [[plain.spawns[0].argv.length, false]])
+    }
+  })
+
+  test('a harness started after the notice was due has it in its prompt and is not stopped for it', async () => {
+    const r = await run(limitIn(19_500, { CLAUDE_BIN: claude(true) }))
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.equal(r.turns.length, 1)
+    assert.match(r.turns[0].prompt, /^do it[^]*TIME LIMIT NOTICE/)
+    assert.equal(notices(r).length, 0)
   })
 })
 
