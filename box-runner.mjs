@@ -10,9 +10,9 @@
 // FERMI_ENVELOPE_* (task signatures, lib/task-envelope.mjs) and
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
-import { spawn, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, rmSync, utimesSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
 
@@ -1173,7 +1173,10 @@ function localProofFailure(payload) {
 			return null
 		}
 		try {
-			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout: 10 * 60_000, stdio: 'pipe' })
+			// It blocks this process: it must end before the time limit, or the work is lost.
+			const rem = payload.repo ? pendingShutdownRemainingMs() : null
+			const timeout = rem === null ? 10 * 60_000 : Math.max(1000, Math.min(10 * 60_000, rem - LIMIT_LEAD_MS))
+			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout, stdio: 'pipe' })
 			if ((contract.expect_exit ?? 0) !== 0) return `'${contract.cmd}' exited 0, contract expects ${contract.expect_exit}`
 		} catch (e) {
 			if ((contract.expect_exit ?? 0) === 0)
@@ -1210,14 +1213,31 @@ function classifyResult(ev) {
 // api_error). Other error results are `harness <kind>` (context_overflow,
 // unknown_error); no error result is `harness exited <code>` with the stderr tail.
 const ROUTE_ERROR_KINDS = new Set(['spend_limit', 'rate_limit', 'auth', 'api_error'])
-function harnessFailureDetail(code, resultEvent, err) {
+// A limit error also names its kind and reset time. `saved` (what became of unpushed
+// work) comes before the stderr tail, which is cut to keep the whole near 500 chars.
+function limitWords(kind, status, text) {
+	if (kind !== 'spend_limit' && kind !== 'rate_limit') return []
+	const epoch = text.match(/limit reached\|(\d{10})\b/)
+	const reset = epoch
+		? new Date(Number(epoch[1]) * 1000).toISOString()
+		: text.match(/\bresets?\s+(?:at\s+|on\s+)?((?=[^·|\n]{0,24}\d)[A-Za-z0-9:, +-]{1,40}(?:\([A-Za-z0-9_/+ -]{1,40}\))?)/i)?.[1].trim()
+	return [...(status != null ? [`kind=${kind}`] : []), ...(reset ? [`resets ${reset}`] : [])]
+}
+
+function harnessFailureDetail(code, resultEvent, err, saved = '') {
 	const outcome = resultEvent ? classifyResult(resultEvent) : null
 	if (outcome && !outcome.ok) {
 		const status = resultEvent.api_error_status
 		const reason =
 			status != null ? `api_error ${status}` : ROUTE_ERROR_KINDS.has(outcome.kind) ? `api_error ${outcome.kind}` : outcome.kind
-		const tail = err ? ` | stderr: ${err.replace(/\s+/g, ' ').trim().slice(-200)}` : ''
-		return `harness ${reason}: ${outcome.detail || 'no result text'}${tail}`
+		const head = [`harness ${reason}: ${outcome.detail || 'no result text'}`, ...limitWords(outcome.kind, status, String(resultEvent.result ?? '')), ...(saved ? [saved] : [])].join(' | ')
+		const room = saved ? Math.max(0, Math.min(200, 487 - head.length)) : 200
+		const tail = err && room ? ` | stderr: ${err.replace(/\s+/g, ' ').trim().slice(-room)}` : ''
+		return `${head}${tail}`
+	}
+	if (saved) {
+		const room = Math.max(80, 470 - saved.length)
+		return `harness exited ${code}: ${err ? `${err.trim().slice(-room)} | ` : ''}${saved}`
 	}
 	return `harness exited ${code}${err ? `: ${err.slice(-500)}` : ''}`
 }
@@ -1228,8 +1248,32 @@ function extractResult(resultEvent) {
 	return (line ? line[1] : String(text)).slice(0, 2000)
 }
 
-/** Ship everything the agent left in WORKDIR/artifacts/ up to R2 (10MB cap each). */
-async function uploadArtifacts() {
+/** Upload one file of WORKDIR/artifacts/ (10MB cap). → true if the gateway took it. */
+async function uploadArtifact(name, until = Infinity) {
+	const path = join(WORKDIR, 'artifacts', name)
+	try {
+		const st = statSync(path)
+		if (!st.isFile() || st.size === 0 || st.size > UPLOAD_MAX_BYTES) return false
+		const res = await fetch(`${FERMI_URL}/box/artifact`, {
+			method: 'POST',
+			headers: {
+				authorization: `Bearer ${TOKEN}`,
+				'x-artifact-name': name,
+				'content-length': String(st.size),
+			},
+			body: readFileSync(path),
+			...(until !== Infinity && { signal: AbortSignal.timeout(Math.max(1, Math.floor(until - Date.now()))) }),
+		})
+		log(`artifact ${name}: ${res.status}`)
+		return res.ok
+	} catch (e) {
+		log(`artifact ${name} failed:`, String(e))
+		return false
+	}
+}
+
+/** Ship everything the agent left in WORKDIR/artifacts/ up to R2. */
+async function uploadArtifacts({ skip = () => false, until = Infinity } = {}) {
 	const dir = join(WORKDIR, 'artifacts')
 	if (!existsSync(dir)) return
 	let names
@@ -1242,24 +1286,434 @@ async function uploadArtifacts() {
 		return
 	}
 	for (const name of names.slice(0, 50)) {
-		const path = join(dir, name)
-		try {
-			const st = statSync(path)
-			if (!st.isFile() || st.size === 0 || st.size > 10 * 1024 * 1024) continue
-			const res = await fetch(`${FERMI_URL}/box/artifact`, {
-				method: 'POST',
-				headers: {
-					authorization: `Bearer ${TOKEN}`,
-					'x-artifact-name': name,
-					'content-length': String(st.size),
+		if (skip(name)) continue
+		if (Date.now() >= until) return log('artifacts: out of time, the rest is not uploaded')
+		await uploadArtifact(name, until)
+	}
+}
+
+// ---- Unpushed work of a failed run (#152) --------------------------------------
+// Before a failed run is reported, the commits no remote has and the uncommitted and
+// new files are written to ./artifacts as `git am` patches. No model call, no push.
+// Bounds: SAVE_WORK_MS to build the patches and SAVE_UPLOAD_MS to upload them, less when
+// the box's power-off is near. Any failure here ends as words in the result.
+const SAVE_WORK_MS = 20_000
+const SAVE_UPLOAD_MS = 15_000
+const LIMIT_LEAD_MS = Number(cfg.LIMIT_LEAD_MS ?? 90_000) // stop the harness this long before the scheduled power-off
+const LIMIT_RESERVE_MS = LIMIT_LEAD_MS / 2 // of that, kept for /box/complete
+const UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+const PATCH_NAME = 'unpushed-work'
+const MAX_PATCHES = 5
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
+// Credential files by path: never in a patch, committed or not. .mcp.json and
+// fermi-browser are the runner's own and hold the box token.
+const CREDENTIAL_FILE =
+	/(^|\/)(\.env(\.(?!(example|sample|template|dist)$)[^/]*)?|\.envrc|\.netrc|_netrc|\.git-credentials|\.npmrc|\.yarnrc\.yml|\.pypirc|\.pgpass|\.htpasswd|\.mcp\.json|fermi-browser|\.fermi-[^/]*|id_(rsa|dsa|ecdsa|ed25519)[^/]*|\.?credentials(\.(json|toml|ya?ml|ini))?|(client_secret|service[-_]?account)[^/]*\.json|(auth|acp_token|secrets?)\.json|antigravity-oauth-token|[^/]*\.(pem|key|p12|pfx|jks|keystore|ppk|tfstate|tfvars)|[^/]*\.tfstate\.backup)$|(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.claude\/\.credentials)(\/|$)/i
+// The same shapes as scripts/scan-secrets.mjs, plus a password in a git URL.
+const SECRET_SHAPE =
+	/sk-ant-[A-Za-z0-9_-]{8,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\bBearer\s+[A-Za-z0-9._~+/-]{20,}|:\/\/(?:x-access-token|oauth2|git):[^\s/@]{8,}@/g
+
+/** An Error whose message is safe to report: fixed words, no command output. */
+const saveError = (why) => Object.assign(new Error(why), { safe: true })
+const saveReason = (e) => (e?.safe ? e.message : 'unexpected error')
+
+/** Run git in `dir`, in the harness's OS sandbox: the agent controls that repository's
+ *  config, and filters set there would otherwise run outside it. Output is latin1, so
+ *  one char is one byte. stderr is dropped: it can quote a remote URL with a token. */
+function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, okCodes = [0] } = {}) {
+	return new Promise((resolvePromise, reject) => {
+		const ms = Math.min(deadline - Date.now(), capMs)
+		if (ms <= 0) return reject(saveError('out of time'))
+		const base = harnessEnv()
+		const [cmd, argv] = policy.wrap('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false', '-c', 'commit.gpgSign=false', '-C', dir, ...args])
+		const proc = execFile(
+			cmd,
+			argv,
+			{
+				cwd: WORKDIR,
+				encoding: 'latin1',
+				maxBuffer: 64 * 1024 * 1024,
+				env: {
+					GIT_AUTHOR_NAME: 'fermi-box-runner',
+					GIT_AUTHOR_EMAIL: 'box-runner@example.invalid',
+					GIT_COMMITTER_NAME: 'fermi-box-runner',
+					GIT_COMMITTER_EMAIL: 'box-runner@example.invalid',
+					GIT_SSH_COMMAND: 'ssh -oBatchMode=yes',
+					...base,
+					GIT_TERMINAL_PROMPT: '0',
+					...env,
 				},
-				body: readFileSync(path),
-			})
-			log(`artifact ${name}: ${res.status}`)
-		} catch (e) {
-			log(`artifact ${name} failed:`, String(e))
+			},
+			(e, stdout) => {
+				clearTimeout(timer)
+				if (!e || okCodes.includes(e.code)) return resolvePromise(stdout)
+				reject(saveError(e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too large' : `git ${args[0]} failed`))
+			},
+		)
+		// Not execFile's own timeout: that waits for every process that holds the pipes.
+		const timer = setTimeout(() => {
+			proc.kill('SIGKILL')
+			reject(saveError('out of time'))
+		}, ms)
+		proc.stdin.on('error', () => {})
+		proc.stdin.end(input, 'latin1')
+	})
+}
+
+/** The clones in WORKDIR: itself, or its direct children (linked worktrees too). */
+function findRepos() {
+	const has = (p) => existsSync(join(p, '.git'))
+	if (has(WORKDIR)) return [WORKDIR]
+	try {
+		return readdirSync(WORKDIR).map((d) => join(WORKDIR, d)).filter(has)
+	} catch {
+		return []
+	}
+}
+
+/** Secrets this box knows by value: its own, and those in the repository's remote URLs. */
+function knownSecrets(gitConfig) {
+	const found = [TOKEN, inference.claudeToken, inference.githubToken, inference.cpaKey]
+	for (const [k, v] of Object.entries(cfg)) if (/TOKEN|SECRET|PASSWORD|_KEY$/i.test(k)) found.push(v)
+	const leaves = (v) => (v && typeof v === 'object' ? Object.values(v).forEach(leaves) : typeof v === 'string' && v.length >= 20 && found.push(v))
+	for (const v of Object.values(inference.seeded)) {
+		try {
+			leaves(JSON.parse(v))
+		} catch {}
+	}
+	for (const m of gitConfig.matchAll(/:\/\/([^\s/@]+)@/g)) found.push(m[1].split(':').at(-1))
+	for (const m of gitConfig.matchAll(/authorization:\s*\w+\s+(\S+)/gi)) found.push(m[1])
+	const decoded = found.map((s) => {
+		try {
+			return decodeURIComponent(s)
+		} catch {
+			return s
+		}
+	})
+	return [...new Set([...found, ...decoded])].filter((s) => typeof s === 'string' && s.length >= 8 && s !== 'x-access-token')
+}
+
+function unquotePath(p) {
+	if (!p.startsWith('"')) return p
+	const esc = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+	return p.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, c) => (c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : (esc[c] ?? c)))
+}
+
+/** Split a format-patch text into its mail headers and one section per changed file. */
+function patchSections(text) {
+	const sections = []
+	let mail = ''
+	let cur = null
+	for (const line of text.split('\n')) {
+		if (line.startsWith('diff --git ')) {
+			// Renames are off, so the line is `a/P b/P` with the same P (or both quoted).
+			const names = line.slice(11)
+			const path = unquotePath(names.slice(0, (names.length - 1) / 2)).slice(2)
+			cur = { path: Buffer.from(path, 'latin1').toString('utf8'), size: 0, added: [], kept: [], blob: null, binary: false }
+			sections.push(cur)
+		} else if (/^From [0-9a-f]{40} Mon Sep 17 00:00:00 2001$/.test(line)) cur = null
+		if (!cur) {
+			mail += `${line}\n`
+			continue
+		}
+		cur.size += line.length + 1
+		if (line[0] === '+') cur.added.push(line)
+		else if (line[0] === '-' || line[0] === ' ') cur.kept.push(line)
+		else if (line.startsWith('index ')) cur.blob = line.match(/\.\.([0-9a-f]+)/)?.[1] ?? null
+		else if (line === 'GIT binary patch') cur.binary = true
+	}
+	return { mail, sections }
+}
+
+/** One repository's clone, seen through `git` calls that share a deadline. */
+async function openRepo(dir, deadline) {
+	const git = (args, opts) => saveGit(dir, deadline, args, opts)
+	const config = await git(['config', '--get-regexp', '^(remote|url|http)\\.'], { okCodes: [0, 1] })
+	const secrets = knownSecrets(config).map((s) => Buffer.from(s, 'utf8').toString('latin1'))
+	const head = (await git(['rev-parse', '-q', '--verify', 'HEAD^{commit}'], { okCodes: [0, 1] })).trim() || null
+	const remote = (await git(['for-each-ref', '--format=%(objectname)', 'refs/remotes'])).split('\n').filter(Boolean)
+	return { dir, git, secrets, head, remote, asked: false }
+}
+
+/** The commits of `tip` that neither a remote nor `covered` has, newest first. */
+const missingCommits = async (repo, tip, covered = []) =>
+	(await repo.git(['rev-list', '--topo-order', '--ignore-missing', '--stdin'], { input: [tip, ...[...repo.remote, ...covered].map((s) => `^${s}`), ''].join('\n') })).split('\n').filter(Boolean)
+
+/** As missingCommits, but asks the remote once before it says something is unpushed: a push
+ *  to a URL, or from a single-branch clone, leaves no remote-tracking ref. */
+async function unpushedCommits(repo, tip, covered) {
+	const list = await missingCommits(repo, tip, covered)
+	if (!list.length || repo.asked) return list
+	repo.asked = true
+	const refs = await repo.git(['ls-remote', '--heads', 'origin'], { capMs: 5000 }).catch(() => '')
+	repo.remote.push(...[...refs.matchAll(/^([0-9a-f]{40})\t/gm)].map((m) => m[1]))
+	return missingCommits(repo, tip, covered)
+}
+
+/** The remote commit the patch of `tip` starts from (null: none, an empty repository),
+ *  and whether its commits can go in one by one (no merge, no message git am misreads). */
+async function patchBase(repo, tip, commits) {
+	if (!commits.length) return { base: tip, linear: true }
+	const input = [tip, ...repo.remote.map((s) => `^${s}`), ''].join('\n')
+	const parents = (await repo.git(['rev-list', '--boundary', '--parents', '--ignore-missing', '--stdin'], { input })).split('\n').filter(Boolean)
+	const boundary = parents.filter((l) => l[0] === '-').map((l) => l.slice(1, 41))
+	const merges = parents.some((l) => l[0] !== '-' && l.split(' ').length > 2)
+	if (!merges) {
+		const messages = (await repo.git(['log', '-z', '--format=%B', '--ignore-missing', '--stdin'], { input })).split('\0').slice(0, commits.length)
+		return { base: boundary[0] ?? null, linear: messages.every((m) => m.trim() && !/^(diff -|Index: |---|From )/m.test(m)) }
+	}
+	// Several remote commits were merged: start from the one that leaves the fewest changed files.
+	let best = { base: null, files: Infinity }
+	for (const base of boundary.slice(0, 4)) {
+		const files = (await repo.git(['diff', '--name-only', '--no-renames', base, tip])).split('\n').length
+		if (files < best.files) best = { base, files }
+	}
+	return { base: best.base, linear: false }
+}
+
+/** The patch text of `range`, without the paths in `skip`. Adds to `skip` (path → why)
+ *  the credential files, files with a secret in them, and the largest files over `max`. */
+async function buildPatch(repo, range, skip, max) {
+	for (let round = 0; round < 4; round++) {
+		const text = await repo.git([
+			'format-patch', '--stdout', '-p', '--binary', '--full-index', '--no-renames', '--no-signature', '--no-attach', '--no-thread', '--no-cover-letter',
+			'--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '--unified=3', '--src-prefix=a/', '--dst-prefix=b/',
+			...range, '--', '.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`),
+		])
+		const { mail, sections } = patchSections(text)
+		const before = skip.size
+		const literal = (s) => repo.secrets.some((x) => s.includes(x))
+		const shapes = (s) => s.match(SECRET_SHAPE) ?? []
+		// git am would put a secret of a commit message back: the caller squashes instead.
+		if (literal(mail) || shapes(mail).length) throw saveError('secret in a commit message')
+		const binaries = sections.filter((s) => s.binary && s.blob && !/^0+$/.test(s.blob))
+		if (binaries.length) {
+			const out = await repo.git(['cat-file', '--batch'], { input: binaries.map((s) => `${s.blob}\n`).join('') })
+			let at = 0
+			for (const s of binaries) {
+				const nl = out.indexOf('\n', at)
+				const size = Number(out.slice(at, nl).split(' ')[2])
+				if (!Number.isInteger(size)) throw saveError('git cat-file failed')
+				s.added.push(out.slice(nl + 1, nl + 1 + size))
+				at = nl + size + 2
+			}
+		}
+		for (const s of sections) {
+			const added = s.added.join('\n')
+			if (CREDENTIAL_FILE.test(s.path)) skip.set(s.path, 'credential')
+			else if (literal(added)) skip.set(s.path, 'credential')
+			else {
+				const found = shapes(added)
+				// A token-like string the file already had on the remote (a test fixture) is no news.
+				if (found.length) {
+					const kept = s.kept.join('\n')
+					if (found.some((x) => !kept.includes(x))) skip.set(s.path, 'credential')
+				}
+			}
+		}
+		if (skip.size === before) {
+			let size = text.length
+			for (const s of [...sections].sort((a, b) => b.size - a.size)) {
+				if (size <= max) break
+				if (!skip.has(s.path)) skip.set(s.path, 'too large')
+				size -= s.size
+			}
+			if (skip.size === before) {
+				if (size > max) throw saveError('too large')
+				return sections.length ? text : ''
+			}
 		}
 	}
+	throw saveError('credentials could not be left out')
+}
+
+/** A commit object (no ref points to it) of HEAD plus the uncommitted and new files,
+ *  or null if there are none. The repository's own index is not touched. */
+async function snapshotWorktree(repo, tmp, skip) {
+	const index = join(tmp, 'index')
+	const env = { GIT_INDEX_FILE: index }
+	try {
+		// A copy keeps the file times, so unchanged files are not read again.
+		const own = resolve(repo.dir, (await repo.git(['rev-parse', '--git-path', 'index'])).trim())
+		copyFileSync(own, index)
+		// Git reads a file again if it is not older than the index: with a newer index it
+		// would miss an edit of the same size made in the second the index was written.
+		const written = Math.floor(statSync(own).mtimeMs / 1000)
+		utimesSync(index, written, written)
+	} catch (e) {
+		if (e?.safe) throw e
+	}
+	await repo.git(repo.head ? ['read-tree', '--reset', repo.head] : ['read-tree', '--empty'], { env })
+	const fresh = await repo.git(['ls-files', '-o', '--exclude-standard', '-z'], { env })
+	for (const raw of fresh.split('\0').filter(Boolean)) {
+		const path = Buffer.from(raw, 'latin1').toString('utf8')
+		const own = repo.dir === WORKDIR && path.match(/^(artifacts|\.fermi-[^/]*|\.mcp\.json|fermi-browser)(\/|$)/)
+		if (own) skip.set(own[1], 'runner')
+		else if (CREDENTIAL_FILE.test(path)) skip.set(path, 'credential')
+		else {
+			try {
+				if (lstatSync(join(repo.dir, path)).size > UPLOAD_MAX_BYTES) skip.set(path, 'too large')
+			} catch {}
+		}
+	}
+	await repo.git(['add', '-A', '--ignore-errors', '--', '.', ...[...skip.keys()].map((p) => `:(exclude,top,literal)${p}`)], { env, okCodes: [0, 1] })
+	const tree = (await repo.git(['write-tree'], { env })).trim()
+	const old = repo.head ? (await repo.git(['rev-parse', `${repo.head}^{tree}`])).trim() : EMPTY_TREE
+	return tree === old ? null : commitTree(repo, tree, repo.head, 'Uncommitted work of a failed run')
+}
+
+const commitTree = async (repo, tree, parent, message) => (await repo.git(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', message])).trim()
+const commitRange = (sha, parent) => (parent ? [`${parent}..${sha}`] : ['--root', sha])
+
+/** Write the patch of `tip` (and, for a HEAD, its worktree). → { base, skip, lost } or null. */
+async function savePatch(repo, tip, file, tmp, covered) {
+	const commits = tip ? await unpushedCommits(repo, tip, covered) : []
+	const skip = new Map()
+	const lost = []
+	let text = ''
+	let base = tip
+	const flush = () => {
+		mkdirSync(join(WORKDIR, 'artifacts'), { recursive: true })
+		writeFileSync(file, text, 'latin1')
+	}
+	if (tip && (commits.length || tmp)) {
+		const all = covered.length ? await missingCommits(repo, tip) : commits
+		const from = await patchBase(repo, tip, all)
+		base = from.base
+		if (all.length) {
+			const squash = async () => commitRange(await commitTree(repo, `${tip}^{tree}`, base, `Unpushed commits of a failed run (${all.length}, squashed)`), base)
+			try {
+				try {
+					text = await buildPatch(repo, from.linear ? commitRange(tip, base) : await squash(), skip, UPLOAD_MAX_BYTES)
+				} catch (e) {
+					if (e?.message !== 'secret in a commit message') throw e
+					text = await buildPatch(repo, await squash(), skip, UPLOAD_MAX_BYTES)
+				}
+				if (text) flush() // the commits are safe even if the rest runs out of time
+			} catch (e) {
+				// Uncommitted edits alone would not apply to `base`.
+				return { base, skip, lost: [`${all.length} commit(s) (${saveReason(e)})`], text: '' }
+			}
+		}
+	}
+	if (tmp) {
+		try {
+			const snap = await snapshotWorktree(repo, tmp, skip)
+			if (snap) {
+				const wip = await buildPatch(repo, commitRange(snap, repo.head), skip, UPLOAD_MAX_BYTES - text.length)
+				if (wip) {
+					text += wip
+					flush()
+				}
+			}
+		} catch (e) {
+			lost.push(`uncommitted files (${saveReason(e)})`)
+		}
+	}
+	return { base, skip, lost, text }
+}
+
+/** Save the unpushed work of every clone. → { patches: [{ name, base }], missing: [words] } */
+async function collectUnpushedWork(deadline) {
+	const patches = []
+	const missing = []
+	const tmp = mkdtempSync(join(WORKDIR, '.fermi-save-'))
+	const covered = []
+	const counts = { credential: 0, 'too large': 0 }
+	let more = 0
+	const save = async (repo, tip, worktree) => {
+		if (patches.length >= MAX_PATCHES) return void more++
+		const name = `${PATCH_NAME}${patches.length ? `-${patches.length + 1}` : ''}.patch`
+		const dir = worktree ? mkdtempSync(join(tmp, 'wt-')) : null
+		const r = await savePatch(repo, tip, join(WORKDIR, 'artifacts', name), dir, covered)
+		if (tip) covered.push(tip)
+		if (r.text) patches.push({ name, base: r.base })
+		missing.push(...r.lost)
+		for (const [path, why] of r.skip) {
+			if (why === 'runner') continue
+			counts[why]++
+			log(`unpushed work: left out ${JSON.stringify(path)} (${why})`)
+		}
+	}
+	try {
+		const repos = []
+		for (const dir of findRepos()) {
+			try {
+				const repo = await openRepo(dir, deadline)
+				repos.push(repo)
+				await save(repo, repo.head, true)
+			} catch (e) {
+				missing.push(`a clone (${saveReason(e)})`)
+			}
+		}
+		// Then what is on no HEAD: other branches and stashes.
+		for (const repo of repos) {
+			try {
+				const branches = await repo.git(['for-each-ref', '--sort=-committerdate', '--format=%(objectname)', 'refs/heads'])
+				const stashes = await repo.git(['stash', 'list', '--format=%H'])
+				for (const tip of new Set(`${branches}${stashes}`.split('\n').filter(Boolean)))
+					if (!covered.includes(tip) && (await unpushedCommits(repo, tip, covered)).length) await save(repo, tip, false)
+			} catch (e) {
+				missing.push(`other branches (${saveReason(e)})`)
+			}
+		}
+	} finally {
+		rmSync(tmp, { recursive: true, force: true })
+	}
+	if (more) missing.push(`${more} more branch(es)`)
+	if (counts['too large']) missing.push(`${counts['too large']} file(s) over the upload limit`)
+	if (counts.credential) missing.push(`${counts.credential} credential file(s)`)
+	return { patches, missing }
+}
+
+/** Save and upload the unpushed work of a failed run. → the words for the run's result,
+ *  '' if there is nothing to say. Never throws. */
+async function saveUnpushedWork(payload) {
+	if (!payload.repo) return ''
+	try {
+		const rem = pendingShutdownRemainingMs()
+		const until = rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS
+		if (until - Date.now() < 2000) return findRepos().length ? 'unpushed work not saved: out of time' : ''
+		// With little time left, a third of it stays for the upload.
+		const { patches, missing } = await collectUnpushedWork(Date.now() + Math.min(SAVE_WORK_MS, ((until - Date.now()) * 2) / 3))
+		const uploadUntil = Math.min(until, Date.now() + SAVE_UPLOAD_MS)
+		const saved = []
+		for (const p of patches) {
+			if (await uploadArtifact(p.name, uploadUntil)) saved.push(p)
+			else missing.push(`${p.name} (upload failed)`)
+		}
+		const lost = missing.length ? `not saved: ${missing.join(', ')}` : ''
+		if (!saved.length) return lost && `unpushed work ${lost}`
+		const names = saved.map((p) => `${p.name} on ${p.base ? `commit ${p.base}` : 'an empty repository'}`)
+		return `unpushed work saved: ${names.join(', ')} (git am --keep-cr)${lost && `; ${lost}`}`
+	} catch (e) {
+		log('saving unpushed work failed:', saveReason(e))
+		return `unpushed work not saved: ${saveReason(e)}`
+	}
+}
+
+/** runHarness, stopped LIMIT_LEAD_MS before the box's scheduled power-off: at the power-off
+ *  systemd ends the runner with SIGTERM, and a run still going then loses its work. */
+function runHarnessUntilLimit(payload, ...args) {
+	const run = runHarness(...args)
+	if (!payload.repo) return run
+	return new Promise((resolvePromise, reject) => {
+		let timeLimit = false
+		const timer = setInterval(() => {
+			const rem = pendingShutdownRemainingMs()
+			if (rem === null || rem > LIMIT_LEAD_MS) return
+			clearInterval(timer)
+			timeLimit = true
+			log(`box time limit in ${Math.round(rem / 1000)}s: stopping the harness`)
+			const proc = child
+			proc?.kill('SIGTERM')
+			setTimeout(() => proc?.kill('SIGKILL'), 3000).unref()
+			// A process the harness left behind can hold its pipes open: do not wait for that.
+			setTimeout(() => resolvePromise({ code: null, resultEvent: null, err: '', timeLimit }), 5000).unref()
+		}, 1000)
+		run.then((r) => (clearInterval(timer), resolvePromise({ ...r, timeLimit })), reject)
+	})
 }
 
 function powerOff() {
@@ -1399,10 +1853,11 @@ async function main() {
 					const why = `runner_restarted_shutdown_pending: scheduled poweroff in ${Math.max(0, Math.round(remMs / 1000))}s`
 					log(why)
 					await api('/box/report', { note: why }).catch(() => {})
+					const work = await saveUnpushedWork(payload)
 					await api('/box/complete', {
 						task_id: poll.task.id,
 						status: 'failed',
-						result: why,
+						result: work ? `${why} | ${work}` : why,
 						inference_cost_usd: 0,
 					}, 2).catch((e) => log('complete failed:', String(e)))
 					powerOff()
@@ -1426,25 +1881,30 @@ async function main() {
 			// antigravity reports the level its session confirms (runAntigravityAcp).
 			if (missionEffort && ROUTE === 'claude') await reportEffort(missionEffort, 'claude --effort')
 			saveState({ phase: 'harness', ...memSample() })
-			let { code, resultEvent, err, endedBy = 'harness-exit' } = await runHarness(buildPrompt(payload, followups, sessions, resumed), resumeSid)
+			let { code, resultEvent, err, endedBy = 'harness-exit', timeLimit } = await runHarnessUntilLimit(payload, buildPrompt(payload, followups, sessions, resumed), resumeSid)
 			// One corrective rerun when the harness claims success but the proof
 			// contract mechanically fails locally — honest agents self-correct
 			// here instead of being refused at /box/complete.
 			if (code === 0) {
 				ensureRepoDiffArtifact(payload)
 				const proofFail = localProofFailure(payload)
-				if (proofFail) {
+				if (proofFail && timeLimit) {
+					code = 1
+					err = `proof contract unsatisfied: ${proofFail}`
+				} else if (proofFail) {
 					log(`proof self-check failed (${proofFail}); corrective rerun`)
 					const now = memSample()
 					const reason = formatReason({ path: 'proof-rerun', exit: code, oom: oomHit(state.oomKills, now.oomKills), before: state.availMb, now: now.availMb, during: 'harness', extra: [`ended_by=${endedBy}`] })
 					saveState({ unreported: capReasons([...state.unreported, reason]) })
 					deliverReasons()
-					const rerun = await runHarness(
+					const rerun = await runHarnessUntilLimit(
+						payload,
 						buildPrompt(payload, [...followups, `Your previous attempt did not satisfy the proof contract: ${proofFail}. Fix the work so the contract passes, then finish.`], sessions, resumed),
 					)
 					code = rerun.code
 					resultEvent = rerun.resultEvent
 					err = rerun.err
+					timeLimit = rerun.timeLimit
 					if (code === 0) ensureRepoDiffArtifact(payload)
 					const stillFailing = code === 0 ? localProofFailure(payload) : null
 					if (stillFailing) {
@@ -1471,14 +1931,21 @@ async function main() {
 				} catch {}
 			}
 			saveState({ phase: 'finish' })
-			await uploadArtifacts()
+			const saved = code === 0 ? '' : await saveUnpushedWork(payload)
+			const rem = payload.repo ? pendingShutdownRemainingMs() : null
+			await uploadArtifacts({
+				skip: (name) => code !== 0 && saved.includes(`${name} on `), // uploaded already
+				until: rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS,
+			})
 			// Inference cost from the stream-json result event (total_cost_usd).
 			const inferenceCost = Number(resultEvent?.total_cost_usd) || 0
 			const status = code === 0 ? 'done' : 'failed'
 			// On failure, surface the stderr tail so orchestrators can debug remotely.
 			// An API error (spend cap, 429, auth) is reported first and verbatim so
 			// exit_reason says *why* instead of a bare "harness exited 1" (fermi#47).
-			const failDetail = harnessFailureDetail(code, resultEvent, err)
+			let failDetail = harnessFailureDetail(code, resultEvent, err, saved)
+			if (timeLimit && !failDetail.startsWith('harness api_error'))
+				failDetail = [`box time limit: harness stopped ${Math.round(LIMIT_LEAD_MS / 1000)}s before the scheduled power-off`, ...(saved ? [saved] : [])].join(' | ')
 			const completion = await api('/box/complete', {
 				task_id: poll.task.id,
 				status,
@@ -1490,10 +1957,11 @@ async function main() {
 				// contract target is down). We already had our corrective rerun —
 				// fail honestly rather than looping until TTL.
 				log(`server refused done: ${completion.detail ?? 'proof_unverified'}`)
+				const work = await saveUnpushedWork(payload)
 				await api('/box/complete', {
 					task_id: poll.task.id,
 					status: 'failed',
-					result: `proof_unverified: ${completion.detail ?? ''}`.slice(0, 500),
+					result: `proof_unverified: ${completion.detail ?? ''}`.slice(0, work ? Math.max(100, 497 - work.length) : 500) + (work && ` | ${work}`),
 					inference_cost_usd: 0,
 				}).catch((e) => log('failed-complete failed:', String(e)))
 			}
