@@ -129,17 +129,23 @@ patch and its base commit (`unpushed work saved: unpushed-work.patch on commit
 `git checkout -b <branch> <sha> && git am --keep-cr unpushed-work.patch`.
 Commits that include a merge, or whose messages `git am` would misread, are
 squashed into one. A clone with nothing unpushed adds no artifact.
-- Time: at most 20 s to build the patches and 15 s to upload them, less when a
-  power-off is scheduled (half of `LIMIT_LEAD_MS` stays for `/box/complete`).
-  What does not fit is named in the result; the task completes either way.
+- Other clones: linked worktrees, submodules and untracked clones inside the clone
+  count as clones of their own, with their own patch. New files in a stash
+  (`git stash -u`) are part of its patch.
+- Time: at most 20 s to build the patches and 15 s to upload them, one attempt per
+  patch, less when a power-off is scheduled (half of `LIMIT_LEAD_MS` stays for
+  `/box/complete`). What does not fit is named in the result; the task completes
+  either way. A run whose harness succeeded has none of these bounds.
 - Left out: files git ignores, credential files by name (`.env`, `.npmrc`,
   `*.pem`, `.mcp.json`, ...), and any file with a secret this box holds or a
-  token-shaped string in it, even if committed. Remote URLs are never written
-  or logged, and a token in one counts as a secret. A secret inside a compressed
-  or encoded file is not detected. The runner's log names the files left out;
+  token-shaped string on any line of its diff: added, removed or context, also if
+  the remote already has it. A commit message with one is replaced: the commits are
+  squashed. Remote URLs are never written or logged, and a token in one counts as a
+  secret. A secret inside a compressed or encoded file is not detected. The result
+  counts the files left out.
+- Size: patches keep to the 10 MB upload cap, commits first. Files over 10 MB are
+  left out whatever the size of their diff, then the largest until the patch fits;
   the result counts them.
-- Size: patches keep to the 10 MB upload cap, commits first; the largest files
-  are dropped and counted.
 - Time limit: at the scheduled `shutdown -h` systemd ends the runner with
   SIGTERM, which used to lose everything not pushed. The runner now stops the
   harness of a `repo` task `LIMIT_LEAD_MS` (default 90 s) before it, saves the

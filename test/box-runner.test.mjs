@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, exist
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import http from 'node:http'
+import { randomBytes } from 'node:crypto'
 import { ROOT, assertFakeHarness } from './run-worker.mjs'
 import { classifyResult } from '../lib/turn-outcome.mjs'
 import { sandboxBackend } from '../harness/sandbox.mjs'
@@ -1109,7 +1110,7 @@ describe('ISSUE-152: a failed run saves its unpushed work', () => {
   }
 
   // A remote with one commit and the agent's clone of it in WORKDIR/repo (or WORKDIR itself).
-  function clone(change, { at = 'repo' } = {}) {
+  function clone(change, { at = 'repo', files = {} } = {}) {
     const remote = join(realpathSync(mkdtempSync(join(tmpdir(), 'i152-'))), 'remote.git')
     mkdirSync(remote)
     git(remote, 'init', '-q', '--bare', '-b', 'main')
@@ -1119,7 +1120,7 @@ describe('ISSUE-152: a failed run saves its unpushed work', () => {
       const seed = join(remote, '..', 'seed')
       git(work, 'clone', '-q', remote, seed)
       git(seed, 'checkout', '-q', '-B', 'main')
-      o.base = commit(seed, { 'a.txt': 'one\ntwo\nthree\n', '.gitignore': 'ignored.txt\n', 'crlf.txt': 'x\r\ny\r\n' }, 'base')
+      o.base = commit(seed, { 'a.txt': 'one\ntwo\nthree\n', '.gitignore': 'ignored.txt\n', 'crlf.txt': 'x\r\ny\r\n', ...files }, 'base')
       git(seed, 'push', '-q', 'origin', 'main')
       git(work, 'clone', '-q', remote, repo)
       change(repo, o)
@@ -1245,10 +1246,156 @@ describe('ISSUE-152: a failed run saves its unpushed work', () => {
   })
 
   test('a secret in a commit message: the commits are squashed under a message of our own', async () => {
-    const o = clone((repo) => commit(repo, { 'b.txt': 'b\n' }, `use ghp_${'x1Y'.repeat(12)}`))
+    // A subject that is not ASCII would be encoded in the mail header, and `_` with it.
+    for (const subject of ['use', 'clé']) {
+      const o = clone((repo) => commit(repo, { 'b.txt': 'b\n' }, `${subject} ghp_${'x1Y'.repeat(12)}`))
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /x1Yx1Y/)
+      assert.equal(restore(r, o).read('b.txt'), 'b\n')
+    }
+  })
+
+  test('F1: a secret the remote already has does not reach the patch by a removed, context, hunk header or binary line', async () => {
+    const token = `ghp_${'Ab1'.repeat(12)}`
+    const pem = (body) => `{"private_key": "-----BEGIN PRIVATE KEY-----\\n${body}\\n-----END PRIVATE KEY-----"}\n`
+    const lines = 'l1\nl2\nl3\nl4\nl5\n'
+    const files = {
+      'removed.js': `const token = "${token}"\n`, 'context.txt': `token=${token}\nx\n`, 'box.txt': 'box-token\ny\n',
+      'config.json': pem('oldbody'), 'old.bin': `\0${token}`,
+      // The header after @@ is cut at 80 bytes, so only a piece of this token would be in it.
+      'hunk.c': `${'f'.repeat(60)}_${token}\n${lines}`, 'hunk2.c': `f_${token}\n${lines}`,
+    }
+    const o = clone((repo) => {
+      commit(repo, { 'removed.js': 'const token = env.T\n', 'context.txt': `token=${token}\nX\n`, 'config.json': pem('newbody'), 'ok.txt': 'ok\n' }, 'c1')
+      put(repo, { 'box.txt': 'y\n', 'old.bin': '\0clean', 'hunk.c': files['hunk.c'].replace('l5', 'L5'), 'hunk2.c': files['hunk2.c'].replace('l5', 'L5') })
+    }, { files })
     const r = await runBox({ ...limited, payload, setup: o.setup })
-    assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /ghp_/)
+    assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /ghp_|Ab1|box-token|PRIVATE KEY|body|GIT binary/)
+    const c = restore(r, o)
+    assert.equal(c.read('ok.txt'), 'ok\n')
+    assert.match(c.read('hunk.c'), /L5/)
+    assert.match(c.read('hunk2.c'), /L5/)
+    assert.match(result(r), /; not saved: 5 credential file\(s\)$/)
+  })
+
+  test('F2: a disk that fills up during the second write leaves the patch of the commits whole', async () => {
+    const o = clone(threeKinds)
+    const runner = join(mkdtempSync(join(tmpdir(), 'i152-')), 'full-disk.mjs')
+    writeFileSync(runner, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const write = fs.writeFileSync
+fs.writeFileSync = (file, data, ...rest) => {
+  if (!String(data).includes('Uncommitted work of a failed run')) return write(file, data, ...rest)
+  write(file, data.slice(0, 300), ...rest)
+  throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+}
+syncBuiltinESMExports()
+await import(${JSON.stringify(join(ROOT, 'box-runner.mjs'))})
+`)
+    const r = await runBox({ ...limited, payload, setup: o.setup, runner })
+    assert.match(result(r), /; not saved: uncommitted files \(disk full\)$/)
+    const c = restore(r, o)
+    assert.equal(c.read('b.txt'), 'committed\n')
+    assert.equal(c.read('a.txt'), 'one\ntwo\nthree\n')
+    assert.equal(artifacts(r).filter((c) => c.body.startsWith('From ')).length, 1)
+  })
+
+  test('F3: one very large file, committed or edited, does not take the rest with it', async () => {
+    const huge = randomBytes(60 * 1024 * 1024)
+    const o = clone((repo) => {
+      commit(repo, { 'important.js': 'fix\n' })
+      commit(repo, { 'huge.bin': huge })
+      put(repo, { 'a.txt': 'small fix\n', 'crlf.txt': huge })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('important.js'), 'fix\n')
+    assert.equal(c.read('a.txt'), 'small fix\n')
+    assert.match(result(r), /; not saved: 2 file\(s\) over the upload limit$/)
+  })
+
+  test('F3: files that are too large only together do not take the rest with them', async () => {
+    const o = clone((repo) => commit(repo, { 'important.js': 'fix\n', ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((n) => [`${n}.bin`, randomBytes(9 * 1024 * 1024)])) }))
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(restore(r, o).read('important.js'), 'fix\n')
+    assert.match(result(r), /; not saved: 7 file\(s\) over the upload limit$/)
+  })
+
+  test('F4: new files in a stash come back, those git ignores do not', async () => {
+    const o = clone((repo) => {
+      put(repo, { 'a.txt': 'stashed\n', 'dir/stashed new é.txt': 'new\n', 'ignored.txt': 'sekret\n' })
+      git(repo, 'stash', 'push', '-q', '--all')
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('a.txt'), 'stashed\n')
+    assert.equal(c.read('dir/stashed new é.txt'), 'new\n')
+    assert.equal(c.has('ignored.txt'), false)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F5: a worktree and another clone inside the clone get their own patch', async () => {
+    const o = clone((repo, { remote }) => {
+      commit(repo, { 'c.txt': 'c\n' })
+      git(repo, 'worktree', 'add', '-q', '-b', 'wt', '.worktrees/x', 'origin/main')
+      git(repo, 'worktree', 'add', '-q', '--detach', '.worktrees/clean')
+      git(repo, 'clone', '-q', remote, 'inner')
+      put(repo, { '.worktrees/x/a.txt': 'in the worktree\n', 'inner/a.txt': 'in the inner clone\n', 'b.txt': 'b\n' })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(patches(r).length, 3, result(r))
+    for (const f of patches(r)) assert.doesNotMatch(readFileSync(join(r.work, 'artifacts', f), 'utf8'), /Subproject/)
     assert.equal(restore(r, o).read('b.txt'), 'b\n')
+    const others = ['unpushed-work-2.patch', 'unpushed-work-3.patch'].map((n) => restore(r, o, n).read('a.txt'))
+    assert.deepEqual(others.sort(), ['in the inner clone\n', 'in the worktree\n'])
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F5: an edit in a submodule gets its own patch', async () => {
+    const o = clone((repo, { remote }) => {
+      git(repo, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', remote, 'sub')
+      git(repo, 'commit', '-qm', 'add the submodule')
+      git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/feat')
+      put(repo, { 'sub/a.txt': 'in the submodule\n' })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(restore(r, o).read('a.txt'), 'in the submodule\n')
+  })
+
+  // A power-off that is near. The proof command arms it, so the harness has ended before.
+  const armed = (inMs, lead) => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i152-')))
+    writeFileSync(join(dir, 'next'), `USEC=${(Date.now() + inMs) * 1000}\nMODE=poweroff\n`)
+    return { dir, env: { SYSTEMD_SHUTDOWN_FILE: join(dir, 'scheduled'), LIMIT_LEAD_MS: String(lead) } }
+  }
+
+  test('F7: the proof command of a successful run is not cut short by a scheduled power-off', async () => {
+    const { dir, env } = armed(36_000, 30_000)
+    renameSync(join(dir, 'next'), join(dir, 'scheduled'))
+    const o = clone(threeKinds)
+    const r = await runBox({ env, payload: { ...payload, proof_contract: JSON.stringify({ kind: 'test', cmd: 'sleep 7' }) }, setup: o.setup })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    assert.equal(r.spawns.length, 1)
+  })
+
+  test('F8: the uploads of a successful run have no deadline', async () => {
+    const { dir, env } = armed(5000, 30_000)
+    const o = clone(threeKinds)
+    const setup = (work) => (o.setup(work), put(work, { 'artifacts/a.txt': 'proof a\n', 'artifacts/b.txt': 'proof b\n' }))
+    const r = await runBox({ env, payload: { ...payload, proof_contract: JSON.stringify({ kind: 'test', cmd: `cp ${dir}/next ${dir}/scheduled` }) }, setup })
+    assert.ok(existsSync(join(dir, 'scheduled')), r.out)
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    const sent = artifacts(r).map((c) => c.body)
+    assert.ok(sent.includes('proof a\n') && sent.includes('proof b\n'), r.out)
+  })
+
+  test("an agent's artifact whose name is the end of a patch's name is uploaded too", async () => {
+    const o = clone(threeKinds)
+    const setup = (work) => (o.setup(work), put(work, { 'artifacts/work.patch': 'mine 1\n', 'artifacts/patch': 'mine 2\n' }))
+    const r = await runBox({ ...limited, payload, setup })
+    const sent = artifacts(r).map((c) => c.body)
+    assert.ok(sent.includes('mine 1\n') && sent.includes('mine 2\n'), r.out)
+    assert.equal(sent.filter((b) => b.startsWith('From ')).length, 1)
   })
 
   test('the runner\'s own files stay out when WORKDIR itself is the clone', async () => {
@@ -1323,16 +1470,19 @@ describe('ISSUE-152: a failed run saves its unpushed work', () => {
     assert.match(result(r), /; not saved: uncommitted files \(out of time\)/)
   })
 
-  test('an upload the gateway refuses or never answers: said in the result, the task still completes', async () => {
+  test('F6: an upload the gateway refuses or never answers: tried once, said in the result, the task still completes', async () => {
     const refuse = (url, res) => url === '/box/artifact' && ((res.statusCode = 500), res.end('{}'), true)
     const o = clone(threeKinds)
     const r = await runBox({ ...limited, payload, setup: o.setup, gateway: refuse })
     assert.match(result(r), /^harness api_error 429: .* \| unpushed work not saved: unpushed-work\.patch \(upload failed\)$/)
+    const tries = (run) => artifacts(run).filter((c) => c.body.startsWith('From ')).length
+    assert.equal(tries(r), 1)
     let first = true
     const hang = (url) => url === '/box/artifact' && first && !(first = false)
     const o2 = clone(threeKinds)
     const r2 = await runBox({ ...limited, payload, setup: o2.setup, gateway: hang })
     assert.match(result(r2), /unpushed work not saved: unpushed-work\.patch \(upload failed\)$/)
+    assert.equal(tries(r2), 1)
   })
 
   test('limit errors name the reset time in either form; a long stderr does not push the patch out of 500 chars', async () => {
