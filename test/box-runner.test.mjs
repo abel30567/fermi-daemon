@@ -34,7 +34,7 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       const json = req.headers['content-type'] === 'application/json'
-      calls.push({ path: req.url, body: json ? JSON.parse(body) : body })
+      calls.push({ path: req.url, artifact: req.headers['x-artifact-name'], body: json ? JSON.parse(body) : body })
       if (calls.at(-1).body.note?.startsWith('⚠️ possibly stuck')) writeFileSync(join(home, 'stuck'), '')
       onCall?.(calls.at(-1), child)
       if (gateway?.(req.url, res, polls, calls.at(-1))) return void (req.url === '/box/poll' && polls++)
@@ -1680,5 +1680,65 @@ PATH='${process.env.PATH}' exec git "$@"
     const r = await runBox({ env: NO_LIMIT, payload, setup: o.setup, gateway })
     assert.equal(r.completes.length, 2, r.out)
     assert.match(r.completes[1].result, /^proof_unverified: target down \| unpushed work saved: /)
+  })
+})
+
+describe('ISSUE-157: the proof file and the runner\'s own files are uploaded first', () => {
+  const RESULT = { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'artifact', name: 'result.md', min_bytes: 20 }) }
+  const env = { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' }
+  const shots = (n) => Array.from({ length: n }, (_, i) => `Shot-${String(i).padStart(2, '0')}.png`)
+  const fill = (work, names) => {
+    mkdirSync(join(work, 'artifacts'), { recursive: true })
+    for (const name of names) writeFileSync(join(work, 'artifacts', name), `the content of ${name}\n`)
+  }
+  const sent = (r) => r.calls.filter((c) => c.path === '/box/artifact').map((c) => c.artifact)
+  const leftOut = (r) => r.notes.filter((n) => n.startsWith('artifacts: '))
+  // Like the real gateway: `done` is refused while the contract's file has not arrived.
+  const checksProof = () => {
+    let arrived = false
+    return (url, res, polls, call) => {
+      if (call.artifact === 'result.md') arrived = true
+      if (url !== '/box/complete' || call.body.status !== 'done' || arrived) return false
+      res.end(JSON.stringify({ error: 'proof_unverified', detail: 'artifact_missing: result.md' }))
+      return true
+    }
+  }
+
+  test('60 files that sort before result.md: it is uploaded first, the run is done, one note counts the rest', async () => {
+    const r = await runBox({ env, payload: RESULT, setup: (work) => fill(work, [...shots(60), 'result.md']), gateway: checksProof() })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    assert.deepEqual(sent(r), ['result.md', ...shots(49)])
+    assert.deepEqual(leftOut(r), ['artifacts: 11 file(s) left out, over the limit of 50'])
+    assert.ok(r.out.includes(leftOut(r)[0]), r.out)
+  })
+
+  test('a failed run with 60 files: the patch, the proof file, out.diff and the diagnostics arrive', async () => {
+    const setup = (work) => {
+      fill(work, [...shots(60), 'result.md', 'out.diff'])
+      const repo = join(work, 'repo')
+      mkdirSync(repo)
+      assert.equal(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo }).status, 0)
+      writeFileSync(join(repo, 'a.txt'), 'unpushed\n')
+    }
+    const r = await runBox({ mode: 'crash', env, payload: { ...RESULT, repo: 'o/r', branch: 'main' }, setup })
+    assert.equal(r.completes[0].status, 'failed', r.out)
+    assert.match(r.completes[0].result, /unpushed work saved: unpushed-work\.patch/)
+    assert.deepEqual(sent(r), ['unpushed-work.patch', 'result.md', 'out.diff', 'harness-stderr.txt', 'harness-result.json', ...shots(46)])
+    assert.deepEqual(leftOut(r), ['artifacts: 14 file(s) left out, over the limit of 50'])
+  })
+
+  test('50 files and a folder: all uploaded, no note', async () => {
+    const setup = (work) => (fill(work, [...shots(49), 'result.md']), mkdirSync(join(work, 'artifacts', 'A-folder')))
+    const r = await runBox({ env, payload: RESULT, setup })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    assert.deepEqual(sent(r), ['result.md', ...shots(49)])
+    assert.deepEqual(leftOut(r), [])
+    assert.doesNotMatch(r.out, /left out/)
+  })
+
+  test('51 files under a free-text contract: name order, one left out', async () => {
+    const r = await runBox({ env, setup: (work) => fill(work, shots(51)) })
+    assert.deepEqual(sent(r), shots(50))
+    assert.deepEqual(leftOut(r), ['artifacts: 1 file(s) left out, over the limit of 50'])
   })
 })
