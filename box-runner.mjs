@@ -11,7 +11,7 @@
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, cpSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
@@ -652,7 +652,8 @@ function runAntigravityAcp(prompt) {
 		let sessionId = null
 		let prompted = false
 		let notice = null
-		let delivered = false // the RESULT: line is in and no work came after it
+		let resultAt = 0 // when the RESULT: line came, 0 if a tool call or thought came after it
+		let recent = '\n' // the end of the text since then: enough to find a RESULT: line split over chunks
 		const pending = new Map()
 
 		const reporter = setInterval(() => {
@@ -712,6 +713,11 @@ function runAntigravityAcp(prompt) {
 		}
 
 		const hasResultSinceAsync = () => /(?:^|\n)RESULT:\s*\S/.test(assistantText.slice(lastAsyncIdx))
+
+		const workedOn = () => {
+			resultAt = 0
+			recent = '\n'
+		}
 
 		const armAsyncTimers = (immediateSettle = false) => {
 			if (!waitingAsync || settled) return
@@ -811,7 +817,9 @@ function runAntigravityAcp(prompt) {
 					if (u.sessionUpdate === 'agent_message_chunk') {
 						const chunk = typeof u.content?.text === 'string' ? u.content.text : (typeof u.text === 'string' ? u.text : '')
 						if (chunk) assistantText += chunk
-						delivered = hasResultSinceAsync()
+						recent += chunk
+						if (!resultAt && recent.includes('\nRESULT:')) resultAt = Date.now()
+						recent = recent.slice(-7)
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call') {
 						turns++
@@ -820,14 +828,14 @@ function runAntigravityAcp(prompt) {
 							sawAsyncTool = true
 							lastAsyncIdx = assistantText.length
 						}
-						delivered = false
+						workedOn()
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'tool_call_update') {
 						lastTool = u.title || u.toolCall?.title || lastTool
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'agent_thought_chunk') {
 						if (turns === 0) lastTool = 'thinking'
-						delivered = false
+						workedOn()
 						if (waitingAsync) armAsyncTimers(false)
 					} else if (u.sessionUpdate === 'usage_update') {
 						if (waitingAsync) armAsyncTimers(true)
@@ -874,8 +882,8 @@ function runAntigravityAcp(prompt) {
 			})
 			const stopReason = promptRes?.stopReason ?? 'end_turn'
 			const ok = stopReason === 'end_turn' || stopReason === 'stop_sequence'
-			// Cancelled for the notice, unless the agent had just finished.
-			if (notice && text !== notice && !(ok && hasResultSinceAsync())) return askNotice()
+			// Cancelled for the notice, unless the agent finished as the cancel was sent.
+			if (notice && text !== notice && !(ok && resultAt)) return askNotice()
 			// Antigravity 1.5+ runs invoke_subagent asynchronously: the initial
 			// session/prompt returns end_turn while subagents are still running,
 			// then auto-wakes the parent turn via session/update as they finish.
@@ -896,14 +904,17 @@ function runAntigravityAcp(prompt) {
 			sawAsyncTool = false
 			lastAsyncIdx = 0
 			assistantText = ''
+			workedOn()
 			return ask(notice)
 		}
 
 		// ACP takes one prompt at a time: cancel the turn, then prompt the same session.
 		turn = {
 			notify: (text) => {
-				if (!prompted || settled || delivered) return false
+				if (!prompted || settled || Date.now() - resultAt < RESULT_EXIT_MS) return false
+				if (resultAt) keepDelivered({ type: 'result', subtype: 'success', is_error: false, result: assistantText.trim(), total_cost_usd: 0 })
 				notice = text
+				workedOn() // only a RESULT: line after the cancel says that the turn finished
 				send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })
 				if (waitingAsync) askNotice().catch(failAcp) // no prompt is open that would answer
 				return true
@@ -1006,7 +1017,7 @@ function runHarness(prompt, resumeSessionId = null) {
 		let lastActivity = Date.now()
 		let stuckNoted = false
 		let sessionSaved = false
-		let delivered = false // the turn's successful result is in: only its exit is still to come
+		let resultAt = 0 // when the last successful result came, 0 if the turn worked on after it
 		let notice = null // { text, sessionId } once this turn is stopped to give it a notice
 		let finished = false
 
@@ -1031,10 +1042,10 @@ function runHarness(prompt, resumeSessionId = null) {
 					if (tool) lastTool = tool
 					// A turn that works on after a result starts with `init`; other system events
 					// are bookkeeping, e.g. of the background shells ended at the exit.
-					if (ev.type === 'assistant' || ev.type === 'user' || ev.subtype === 'init') delivered = false
+					if (ev.type === 'assistant' || ev.type === 'user' || ev.subtype === 'init') resultAt = 0
 					if (ev.type === 'result') {
 						resultEvent = ev
-						delivered = classifyResult(ev).ok
+						resultAt = classifyResult(ev).ok ? Date.now() : 0
 					}
 				} catch {}
 			}
@@ -1063,17 +1074,17 @@ function runHarness(prompt, resumeSessionId = null) {
 			finished = true
 			clearInterval(reporter)
 			child = null
-			// Stopped for the notice, unless it had just finished or the limit came first.
-			const stopped = notice && turn === self && payload.code !== 0
-			if (stopped && !delivered) return resolvePromise(runHarness(notice.text, notice.sessionId))
-			resolvePromise(stopped ? { ...payload, code: 0 } : payload) // our signal, not a failure
+			// Stopped for the notice, unless the limit came first. What the harness says after
+			// our signal counts for nothing: the CLI then flushes the result of a turn still at work.
+			resolvePromise(notice && turn === self ? runHarness(notice.text, notice.sessionId) : payload)
 		}
 		// `claude -p` reads its prompt until stdin closes and takes nothing after that:
 		// stop the turn, then resume the same session with the notice as its prompt.
 		const self = (turn = {
 			notify: (text) => {
 				const sessionId = sessionSaved ? readSavedSessionId() : null
-				if (finished || delivered || !sessionId) return false
+				if (finished || !sessionId || Date.now() - resultAt < RESULT_EXIT_MS) return false
+				if (resultEvent && classifyResult(resultEvent).ok) keepDelivered(resultEvent)
 				notice = { text, sessionId }
 				stopChild(proc, () => finish({ code: null, resultEvent, err }))
 				return true
@@ -1417,6 +1428,56 @@ const SECRET_SHAPE =
 
 let agentLimit = null // when the agent's time limit ends (epoch ms), null if unknown
 let noticed = false // the agent was told that its time is nearly up
+let kept = null // { resultEvent, files } a turn delivered before it was stopped for the notice
+
+// After a successful result the harness gets this long to exit before the notice. One that
+// is still there then waits, e.g. for a background build, and will work again.
+const RESULT_EXIT_MS = 10_000
+
+/** Keep a delivered answer and a copy of ./artifacts, in case the notice turn fails. */
+function keepDelivered(resultEvent) {
+	kept = { resultEvent, files: null }
+	const artifacts = join(WORKDIR, 'artifacts')
+	if (!existsSync(artifacts)) return
+	try {
+		kept.files = mkdtempSync(join(WORKDIR, '.fermi-kept-'))
+		const filter = (f) => ((st) => st.isFile() || st.isDirectory() || st.isSymbolicLink())(lstatSync(f))
+		cpSync(artifacts, join(kept.files, 'artifacts'), { recursive: true, verbatimSymlinks: true, filter })
+	} catch (e) {
+		log('artifacts not kept:', String(e?.code ?? e))
+		dropKeptFiles(kept.files)
+		kept.files = null
+	}
+}
+
+function dropKeptFiles(files) {
+	try {
+		if (files) rmSync(files, { recursive: true, force: true })
+	} catch {}
+}
+
+/** The outcome of a run: its own, or what was delivered before the notice if the notice turn
+ *  failed, gave no result or had to be stopped. */
+function settleRun(r) {
+	if (!kept) return r
+	const { resultEvent, files } = kept
+	kept = null
+	const answered = !r.timeLimit && r.code === 0 && classifyResult(r.resultEvent).ok && String(r.resultEvent?.result ?? '').trim()
+	if (!answered) {
+		log(`the notice turn gave no result (code ${r.code}): keeping the answer delivered before it`)
+		r = { code: 0, resultEvent, err: '' }
+		try {
+			if (files && existsSync(join(files, 'artifacts'))) {
+				rmSync(join(WORKDIR, 'artifacts'), { recursive: true, force: true })
+				renameSync(join(files, 'artifacts'), join(WORKDIR, 'artifacts'))
+			}
+		} catch (e) {
+			log('kept artifacts not restored:', String(e?.code ?? e))
+		}
+	}
+	dropKeptFiles(files)
+	return r
+}
 
 /** The gateway's clean-up job ends the agent and its box at its first run after the agent's
  *  created_at + TTL_SECONDS, minutes before the scheduled power-off. The gateway creates the
@@ -1943,8 +2004,9 @@ function stopChild(proc, giveUp) {
 }
 
 /** runHarness with an eye on the time limit: one notice to the agent LIMIT_NOTICE_MS before
- *  the stop, and for a repo task the stop itself, LIMIT_LEAD_MS before the limit. After the
- *  limit the box is ended from outside, and a run still going then loses its work. */
+ *  the stop, and the stop itself, LIMIT_LEAD_MS before the limit, for a repo task or to save
+ *  a kept answer. After the limit the box is ended from outside, and a run still going then
+ *  loses its work. */
 function runHarnessUntilLimit(payload, prompt, ...args) {
 	const noticeDue = (left) => left !== null && left <= LIMIT_LEAD_MS + LIMIT_NOTICE_MS
 	const atStart = agentTimeLeftMs()
@@ -1958,7 +2020,7 @@ function runHarnessUntilLimit(payload, prompt, ...args) {
 	return new Promise((resolvePromise, reject) => {
 		let timeLimit = null // which limit the harness was stopped for
 		const timer = setInterval(() => {
-			const rem = payload.repo ? timeLeftMs() : null
+			const rem = payload.repo || kept ? timeLeftMs() : null
 			const left = agentTimeLeftMs()
 			if (!noticed && noticeDue(left) && left > LIMIT_LEAD_MS && turn.notify(limitNotice(left))) {
 				noticed = true
@@ -1971,9 +2033,9 @@ function runHarnessUntilLimit(payload, prompt, ...args) {
 			timeLimit = left !== null && left <= rem ? "agent's time limit" : 'scheduled power-off'
 			log(`box time limit in ${Math.round(rem / 1000)}s: stopping the harness`)
 			turn = null // a turn that is being stopped for the notice is not resumed
-			stopChild(child, () => resolvePromise({ code: null, resultEvent: null, err: '', timeLimit }))
+			stopChild(child, () => resolvePromise(settleRun({ code: null, resultEvent: null, err: '', timeLimit })))
 		}, 1000)
-		run.then((r) => (clearInterval(timer), resolvePromise({ ...r, timeLimit })), reject)
+		run.then((r) => (clearInterval(timer), resolvePromise(settleRun({ ...r, timeLimit }))), reject)
 	})
 }
 
