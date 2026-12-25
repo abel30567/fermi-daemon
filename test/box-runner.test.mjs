@@ -3,10 +3,11 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import http from 'node:http'
+import { randomBytes } from 'node:crypto'
 import { ROOT, assertFakeHarness } from './run-worker.mjs'
 import { classifyResult } from '../lib/turn-outcome.mjs'
 import { sandboxBackend } from '../harness/sandbox.mjs'
@@ -1081,5 +1082,603 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     assert.deepEqual(ok.notes, ['runner up, route=claude', 't1: UNSIGNED TASK ACCEPTED (grace mode: FERMI_ENVELOPE_ENFORCE is not 1)', 'claimed t1; leasing 0 session(s)', 'leased 0: none; helper=n/a; spawning'])
     const failed = await runBox({ mode: 'crash', env: fakeBox().env })
     assert.deepEqual(failed.notes, ok.notes)
+  })
+})
+
+describe('ISSUE-152: a failed run saves its unpushed work', () => {
+  const NO_LIMIT = { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' }
+  const payload = { prompt: 'do it', proof_contract: 'free text', repo: 'o/r', branch: 'main' }
+  const LIMIT = JSON.stringify({ type: 'result', is_error: true, api_error_status: 429, result: "You've hit your limit · resets 2am (America/New_York)" })
+  const limited = { mode: 'result', env: { ...NO_LIMIT, FAKE_ONCE_RESULT: LIMIT } }
+
+  const git = (cwd, ...a) => {
+    const g = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...a], { cwd })
+    assert.equal(g.status, 0, `git ${a.join(' ')}: ${g.stderr}`)
+    return String(g.stdout).trim()
+  }
+  const put = (dir, files) => {
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(join(dir, f, '..'), { recursive: true })
+      writeFileSync(join(dir, f), text)
+    }
+  }
+  const commit = (dir, files, msg = 'work') => {
+    put(dir, files)
+    git(dir, 'add', '-Af')
+    git(dir, 'commit', '-qm', msg)
+    return git(dir, 'rev-parse', 'HEAD')
+  }
+
+  // A remote with one commit and the agent's clone of it in WORKDIR/repo (or WORKDIR itself).
+  function clone(change, { at = 'repo', files = {} } = {}) {
+    const remote = join(realpathSync(mkdtempSync(join(tmpdir(), 'i152-'))), 'remote.git')
+    mkdirSync(remote)
+    git(remote, 'init', '-q', '--bare', '-b', 'main')
+    const o = { remote }
+    o.setup = (work) => {
+      const repo = (o.repo = join(work, at))
+      const seed = join(remote, '..', 'seed')
+      git(work, 'clone', '-q', remote, seed)
+      git(seed, 'checkout', '-q', '-B', 'main')
+      o.base = commit(seed, { 'a.txt': 'one\ntwo\nthree\n', '.gitignore': 'ignored.txt\n', 'crlf.txt': 'x\r\ny\r\n', ...files }, 'base')
+      git(seed, 'push', '-q', 'origin', 'main')
+      git(work, 'clone', '-q', remote, repo)
+      change(repo, o)
+    }
+    return o
+  }
+  const artifacts = (r) => r.calls.filter((c) => c.path === '/box/artifact')
+  const patches = (r) => (existsSync(join(r.work, 'artifacts')) ? readdirSync(join(r.work, 'artifacts')) : []).filter((f) => f.startsWith('unpushed-work')).sort()
+  const result = (r) => (assert.equal(r.completes.length, 1, r.out), assert.equal(r.completes[0].status, 'failed', r.out), r.completes[0].result)
+
+  // Applies the patch as the result says to: on the named commit of a fresh clone.
+  function restore(r, o, name = 'unpushed-work.patch') {
+    const base = result(r).match(new RegExp(`${name.replace(/\./g, '\\.')} on commit ([0-9a-f]{40})`))?.[1]
+    assert.ok(base, result(r))
+    const fresh = join(mkdtempSync(join(tmpdir(), 'i152-fresh-')), 'c')
+    git(tmpdir(), 'clone', '-q', o.remote, fresh)
+    git(fresh, 'checkout', '-q', '-b', 'resume', base)
+    git(fresh, 'am', '-q', '--keep-cr', join(r.work, 'artifacts', name))
+    return { fresh, base, read: (f) => readFileSync(join(fresh, f), 'latin1'), has: (f) => existsSync(join(fresh, f)) }
+  }
+
+  const threeKinds = (repo) => {
+    commit(repo, { 'b.txt': 'committed\n', 'bin.dat': Buffer.from([0, 1, 2, 255, 10, 13]) }, 'unpushed commit')
+    put(repo, { 'a.txt': 'one\nTWO\nthree\n', 'crlf.txt': 'x\r\nz\r\n', 'dir/new file é.txt': 'new\n' })
+  }
+  const assertThreeKinds = (r, o) => {
+    const c = restore(r, o)
+    assert.equal(c.base, o.base)
+    assert.equal(c.read('b.txt'), 'committed\n')
+    assert.deepEqual(readFileSync(join(c.fresh, 'bin.dat')), Buffer.from([0, 1, 2, 255, 10, 13]))
+    assert.equal(c.read('a.txt'), 'one\nTWO\nthree\n')
+    assert.equal(c.read('crlf.txt'), 'x\r\nz\r\n')
+    assert.equal(c.read('dir/new file é.txt'), 'new\n')
+    assert.match(git(c.fresh, 'log', '--format=%s'), /^Uncommitted work of a failed run\nunpushed commit\nbase$/)
+  }
+
+  test('limit error: a commit, an edit and a new file come back from the patch; reason, kind, reset, base; no call after it', async () => {
+    const o = clone(threeKinds)
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(r.code, 0, r.out)
+    assertThreeKinds(r, o)
+    const text = result(r)
+    assert.ok(text.startsWith("harness api_error 429: You've hit your limit"), text)
+    assert.ok(text.includes(` | kind=rate_limit | resets 2am (America/New_York) | unpushed work saved: unpushed-work.patch on commit ${o.base} (git am --keep-cr)`), text)
+    assert.equal(r.spawns.length, 1, 'no harness after the failure')
+    assert.equal(git(o.remote, 'for-each-ref', '--format=%(refname) %(objectname)'), `refs/heads/main ${o.base}`, 'nothing pushed')
+    // From the harness's last note on: the uploads (the patch first), then the completion.
+    const after = r.calls.slice(r.calls.findIndex((c) => c.path === '/box/artifact')).map((c) => c.path).filter((p) => p !== '/box/heartbeat')
+    assert.deepEqual(after, ['/box/artifact', '/box/artifact', '/box/complete'])
+    assert.ok(git(o.repo, 'status', '--porcelain').includes('?? dir/'), "the clone's own index is untouched")
+  })
+
+  test('box time limit: the harness is stopped before the power-off and the same work comes back', async () => {
+    const o = clone(threeKinds)
+    const f = join(mkdtempSync(join(tmpdir(), 'i152-')), 'scheduled')
+    let power
+    const setup = (work) => {
+      o.setup(work)
+      power = Date.now() + 33_000
+      writeFileSync(f, `USEC=${power * 1000}\nMODE=poweroff\n`)
+    }
+    const r = await runBox({ mode: 'slow', payload, setup, env: { SYSTEMD_SHUTDOWN_FILE: f, LIMIT_LEAD_MS: '30000' } })
+    assert.equal(r.code, 0, r.out)
+    assert.ok(Date.now() < power, 'done before the limit')
+    assertThreeKinds(r, o)
+    assert.match(result(r), /^box time limit: harness stopped 30s before the scheduled power-off \| unpushed work saved: /)
+    assert.equal(r.spawns.length, 1)
+  })
+
+  test('restart with a power-off pending: fails fast as before, with the work of the last runner saved', async () => {
+    const o = clone(threeKinds)
+    const f = join(mkdtempSync(join(tmpdir(), 'i152-')), 'scheduled')
+    writeFileSync(f, `USEC=${(Date.now() + 110_000) * 1000}\nMODE=poweroff\n`)
+    const setup = (work) => (o.setup(work), writeFileSync(join(work, '.mcp.json'), '{}')) // an earlier runner was here
+    const r = await runBox({ resumed: true, payload, setup, env: { SYSTEMD_SHUTDOWN_FILE: f } })
+    assert.equal(r.spawns.length, 0, r.out)
+    assert.match(result(r), /^runner_restarted_shutdown_pending: scheduled poweroff in \d+s \| unpushed work saved: /)
+    assertThreeKinds(r, o)
+  })
+
+  test('a clean, fully pushed clone adds no artifact and no words, also when only the remote knows of the push', async () => {
+    for (const push of [['origin', 'HEAD:refs/heads/feat'], null]) {
+      const o = clone((repo, { remote }) => {
+        commit(repo, { 'b.txt': 'b\n' })
+        git(repo, 'push', '-q', ...(push ?? [remote, 'HEAD:refs/heads/feat']))
+      })
+      // The sandbox has no network on macOS, but this remote is a local path.
+      const r = await runBox({ mode: 'crash', env: NO_LIMIT, payload, setup: o.setup })
+      assert.equal(result(r), 'harness exited 3: boom: harness crashed\n')
+      assert.deepEqual(patches(r), [])
+      assert.equal(artifacts(r).length, 2, 'harness-stderr.txt and harness-result.json')
+    }
+  })
+
+  test('a successful run saves nothing', async () => {
+    const o = clone(threeKinds)
+    const r = await runBox({ env: NO_LIMIT, payload, setup: o.setup })
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'shipped the fix', inference_cost_usd: 0.4321 }])
+    assert.deepEqual(patches(r), [])
+  })
+
+  test('ignored files, credential files and files with a secret in them stay out, committed or not', async () => {
+    const token = `ghp_${'Ab1'.repeat(12)}`
+    const o = clone((repo) => {
+      // A remote with a token in its URL: the token is a known secret, whatever its shape.
+      git(repo, 'remote', 'add', 'other', 'https://someone:plain-secret-1@git.example.com/o/r.git')
+      commit(repo, { 'ok.txt': 'ok\n', '.env': 'K=sekret-a\n', 'leak.sh': `curl -H ${token}\n`, 'blob.bin': `\0\n${token}\n` }, 'c1')
+      commit(repo, { 'leak.sh': 'clean now\n' }, 'c2')
+      put(repo, {
+        'ignored.txt': 'sekret-b\n', 'certs/server.pem': 'sekret-c\n', '.npmrc': 'sekret-d\n', '.env.example': 'K=\n',
+        'url.txt': 'plain-secret-1\n', 'box.txt': 'box-token\n', 'a.txt': 'edited\n',
+      })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const text = readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8')
+    assert.doesNotMatch(text, /sekret-|ghp_|plain-secret|box-token|GIT binary patch/)
+    const c = restore(r, o)
+    assert.deepEqual(['ok.txt', '.env.example'].map(c.has), [true, true])
+    assert.equal(c.read('a.txt'), 'edited\n')
+    for (const f of ['.env', 'leak.sh', 'blob.bin', 'ignored.txt', 'certs/server.pem', '.npmrc', 'url.txt', 'box.txt']) assert.equal(c.has(f), false, f)
+    assert.match(result(r), /; not saved: 7 credential file\(s\)$/)
+    assert.doesNotMatch(result(r) + r.out, /plain-secret|ghp_/)
+  })
+
+  test('a secret in a commit message: the commits are squashed under a message of our own', async () => {
+    // A subject that is not ASCII would be encoded in the mail header, and `_` with it.
+    for (const subject of ['use', 'clé']) {
+      const o = clone((repo) => commit(repo, { 'b.txt': 'b\n' }, `${subject} ghp_${'x1Y'.repeat(12)}`))
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /x1Yx1Y/)
+      assert.equal(restore(r, o).read('b.txt'), 'b\n')
+    }
+  })
+
+  test('F1: a secret the remote already has does not reach the patch by a removed, context, hunk header or binary line', async () => {
+    const token = `ghp_${'Ab1'.repeat(12)}`
+    const pem = (body) => `{"private_key": "-----BEGIN PRIVATE KEY-----\\n${body}\\n-----END PRIVATE KEY-----"}\n`
+    const lines = 'l1\nl2\nl3\nl4\nl5\n'
+    const files = {
+      'removed.js': `const token = "${token}"\n`, 'context.txt': `token=${token}\nx\n`, 'box.txt': 'box-token\ny\n',
+      'config.json': pem('oldbody'), 'old.bin': `\0${token}`,
+      // The header after @@ is cut at 80 bytes, so only a piece of this token would be in it.
+      'hunk.c': `${'f'.repeat(60)}_${token}\n${lines}`, 'hunk2.c': `f_${token}\n${lines}`,
+    }
+    const o = clone((repo) => {
+      commit(repo, { 'removed.js': 'const token = env.T\n', 'context.txt': `token=${token}\nX\n`, 'config.json': pem('newbody'), 'ok.txt': 'ok\n' }, 'c1')
+      put(repo, { 'box.txt': 'y\n', 'old.bin': '\0clean', 'hunk.c': files['hunk.c'].replace('l5', 'L5'), 'hunk2.c': files['hunk2.c'].replace('l5', 'L5') })
+    }, { files })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /ghp_|Ab1|box-token|PRIVATE KEY|body|GIT binary/)
+    const c = restore(r, o)
+    assert.equal(c.read('ok.txt'), 'ok\n')
+    assert.match(c.read('hunk.c'), /L5/)
+    assert.match(c.read('hunk2.c'), /L5/)
+    assert.match(result(r), /; not saved: 5 credential file\(s\)$/)
+  })
+
+  test('F2: a disk that fills up during the second write leaves the patch of the commits whole', async () => {
+    const o = clone(threeKinds)
+    const runner = join(mkdtempSync(join(tmpdir(), 'i152-')), 'full-disk.mjs')
+    writeFileSync(runner, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const write = fs.writeFileSync
+fs.writeFileSync = (file, data, ...rest) => {
+  if (!String(data).includes('Uncommitted work of a failed run')) return write(file, data, ...rest)
+  write(file, data.slice(0, 300), ...rest)
+  throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+}
+syncBuiltinESMExports()
+await import(${JSON.stringify(join(ROOT, 'box-runner.mjs'))})
+`)
+    const r = await runBox({ ...limited, payload, setup: o.setup, runner })
+    assert.match(result(r), /; not saved: uncommitted files \(disk full\)$/)
+    const c = restore(r, o)
+    assert.equal(c.read('b.txt'), 'committed\n')
+    assert.equal(c.read('a.txt'), 'one\ntwo\nthree\n')
+    assert.equal(artifacts(r).filter((c) => c.body.startsWith('From ')).length, 1)
+  })
+
+  test('F3: one very large file, committed or edited, does not take the rest with it', async () => {
+    const huge = randomBytes(60 * 1024 * 1024)
+    const o = clone((repo) => {
+      commit(repo, { 'important.js': 'fix\n' })
+      commit(repo, { 'huge.bin': huge })
+      put(repo, { 'a.txt': 'small fix\n', 'crlf.txt': huge })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('important.js'), 'fix\n')
+    assert.equal(c.read('a.txt'), 'small fix\n')
+    assert.match(result(r), /; not saved: 2 file\(s\) over the upload limit$/)
+  })
+
+  test('F3: files that are too large only together do not take the rest with them', async () => {
+    const o = clone((repo) => commit(repo, { 'important.js': 'fix\n', ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((n) => [`${n}.bin`, randomBytes(9 * 1024 * 1024)])) }))
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(restore(r, o).read('important.js'), 'fix\n')
+    assert.match(result(r), /; not saved: 7 file\(s\) over the upload limit$/)
+  })
+
+  test('F4: new files in a stash come back, those git ignores do not', async () => {
+    const o = clone((repo) => {
+      put(repo, { 'a.txt': 'stashed\n', 'dir/stashed new é.txt': 'new\n', 'ignored.txt': 'sekret\n' })
+      git(repo, 'stash', 'push', '-q', '--all')
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('a.txt'), 'stashed\n')
+    assert.equal(c.read('dir/stashed new é.txt'), 'new\n')
+    assert.equal(c.has('ignored.txt'), false)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F5: a worktree and another clone inside the clone get their own patch', async () => {
+    const o = clone((repo, { remote }) => {
+      commit(repo, { 'c.txt': 'c\n' })
+      git(repo, 'worktree', 'add', '-q', '-b', 'wt', '.worktrees/x', 'origin/main')
+      git(repo, 'worktree', 'add', '-q', '--detach', '.worktrees/clean')
+      git(repo, 'clone', '-q', remote, 'inner')
+      put(repo, { '.worktrees/x/a.txt': 'in the worktree\n', 'inner/a.txt': 'in the inner clone\n', 'b.txt': 'b\n' })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(patches(r).length, 3, result(r))
+    for (const f of patches(r)) assert.doesNotMatch(readFileSync(join(r.work, 'artifacts', f), 'utf8'), /Subproject/)
+    assert.equal(restore(r, o).read('b.txt'), 'b\n')
+    const others = ['unpushed-work-2.patch', 'unpushed-work-3.patch'].map((n) => restore(r, o, n).read('a.txt'))
+    assert.deepEqual(others.sort(), ['in the inner clone\n', 'in the worktree\n'])
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F5: an edit in a submodule gets its own patch', async () => {
+    const o = clone((repo, { remote }) => {
+      git(repo, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', remote, 'sub')
+      git(repo, 'commit', '-qm', 'add the submodule')
+      git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/feat')
+      put(repo, { 'sub/a.txt': 'in the submodule\n' })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(restore(r, o).read('a.txt'), 'in the submodule\n')
+  })
+
+  // A power-off that is near. The proof command arms it, so the harness has ended before.
+  const armed = (inMs, lead) => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i152-')))
+    writeFileSync(join(dir, 'next'), `USEC=${(Date.now() + inMs) * 1000}\nMODE=poweroff\n`)
+    return { dir, env: { SYSTEMD_SHUTDOWN_FILE: join(dir, 'scheduled'), LIMIT_LEAD_MS: String(lead) } }
+  }
+
+  test('F7: the proof command of a successful run is not cut short by a scheduled power-off', async () => {
+    const { dir, env } = armed(36_000, 30_000)
+    renameSync(join(dir, 'next'), join(dir, 'scheduled'))
+    const o = clone(threeKinds)
+    const r = await runBox({ env, payload: { ...payload, proof_contract: JSON.stringify({ kind: 'test', cmd: 'sleep 7' }) }, setup: o.setup })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    assert.equal(r.spawns.length, 1)
+  })
+
+  test('F8: the uploads of a successful run have no deadline', async () => {
+    const { dir, env } = armed(5000, 30_000)
+    const o = clone(threeKinds)
+    const setup = (work) => (o.setup(work), put(work, { 'artifacts/a.txt': 'proof a\n', 'artifacts/b.txt': 'proof b\n' }))
+    const r = await runBox({ env, payload: { ...payload, proof_contract: JSON.stringify({ kind: 'test', cmd: `cp ${dir}/next ${dir}/scheduled` }) }, setup })
+    assert.ok(existsSync(join(dir, 'scheduled')), r.out)
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    const sent = artifacts(r).map((c) => c.body)
+    assert.ok(sent.includes('proof a\n') && sent.includes('proof b\n'), r.out)
+  })
+
+  test("an agent's artifact whose name is the end of a patch's name is uploaded too", async () => {
+    const o = clone(threeKinds)
+    const setup = (work) => (o.setup(work), put(work, { 'artifacts/work.patch': 'mine 1\n', 'artifacts/patch': 'mine 2\n' }))
+    const r = await runBox({ ...limited, payload, setup })
+    const sent = artifacts(r).map((c) => c.body)
+    assert.ok(sent.includes('mine 1\n') && sent.includes('mine 2\n'), r.out)
+    assert.equal(sent.filter((b) => b.startsWith('From ')).length, 1)
+  })
+
+  test('the runner\'s own files stay out when WORKDIR itself is the clone', async () => {
+    const o = clone(threeKinds, { at: '.' })
+    const setup = (work) => {
+      const elsewhere = join(work, '..', 'elsewhere')
+      mkdirSync(elsewhere)
+      o.setup(elsewhere)
+      for (const f of readdirSync(elsewhere)) renameSync(join(elsewhere, f), join(work, f))
+      put(work, { 'artifacts/shot.txt': 'proof\n' })
+    }
+    const r = await runBox({ ...limited, payload, setup })
+    assertThreeKinds(r, o)
+    const c = restore(r, o)
+    for (const f of ['.mcp.json', 'artifacts', '.fermi-runner-state.json']) assert.equal(c.has(f), false, f)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('a merge of a newer base, another branch and a stash: one patch each, all apply', async () => {
+    const o = clone((repo, o) => {
+      git(repo, 'checkout', '-q', '-b', 'side')
+      commit(repo, { 'side.txt': 'side\n' })
+      git(repo, 'checkout', '-q', '-b', 'feat', 'main')
+      commit(repo, { 'a.txt': 'one\ntwo\nmine\n' })
+      const seed = join(o.remote, '..', 'seed')
+      o.newer = commit(seed, { 'a.txt': 'one\ntwo\ntheirs\n', 'main.txt': 'm\n' }, 'newer')
+      git(seed, 'push', '-q', 'origin', 'main')
+      git(repo, 'fetch', '-q')
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'merge', 'origin/main'], { cwd: repo })
+      assert.ok(existsSync(join(repo, '.git/MERGE_HEAD')), 'a conflicting merge is under way')
+      commit(repo, { 'a.txt': 'one\ntwo\nboth\n' }, 'merge')
+      put(repo, { 'a.txt': 'stashed\n' })
+      git(repo, 'stash')
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.equal(patches(r).length, 3, r.out)
+    const head = restore(r, o)
+    assert.equal(head.base, o.newer)
+    assert.equal(head.read('a.txt'), 'one\ntwo\nboth\n')
+    const others = ['unpushed-work-2.patch', 'unpushed-work-3.patch'].map((n) => restore(r, o, n))
+    assert.ok(others.some((c) => c.has('side.txt')))
+    assert.ok(others.some((c) => c.read('a.txt') === 'stashed\n'))
+  })
+
+  test('over the upload limit: the commits are saved first and the result says what is missing', async () => {
+    const big = 'x'.repeat(99) + '\n'
+    const o = clone((repo) => {
+      commit(repo, { 'b.txt': 'committed\n' })
+      put(repo, { 'a.txt': 'edited\n', 'big1.txt': big.repeat(60_000), 'big2.txt': big.repeat(60_000), 'huge.txt': big.repeat(120_000) })
+    })
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('b.txt'), 'committed\n')
+    assert.equal(c.read('a.txt'), 'edited\n')
+    assert.equal(c.has('huge.txt'), false)
+    assert.equal(['big1.txt', 'big2.txt'].filter(c.has).length, 1)
+    assert.match(result(r), /; not saved: 2 file\(s\) over the upload limit$/)
+  })
+
+  test('a clean filter set by the agent runs in the sandbox, and a git that hangs is cut off', { skip: !sandboxBackend() && 'no OS sandbox' }, async () => {
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'i152-out-')))
+    const o = clone((repo) => {
+      commit(repo, { 'b.txt': 'committed\n' })
+      put(repo, { '.gitattributes': '*.txt filter=evil\n', 'a.txt': 'edited\n' })
+      git(repo, 'config', 'filter.evil.clean', `touch ${outside}/pwned; sleep 60; cat`)
+    })
+    const started = Date.now()
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.ok(Date.now() - started < 50_000, 'bounded')
+    assert.equal(existsSync(join(outside, 'pwned')), false)
+    assert.equal(restore(r, o).read('b.txt'), 'committed\n')
+    assert.match(result(r), /; not saved: uncommitted files \(out of time\)/)
+  })
+
+  test('F6: an upload the gateway refuses or never answers: tried once, said in the result, the task still completes', async () => {
+    const refuse = (url, res) => url === '/box/artifact' && ((res.statusCode = 500), res.end('{}'), true)
+    const o = clone(threeKinds)
+    const r = await runBox({ ...limited, payload, setup: o.setup, gateway: refuse })
+    assert.match(result(r), /^harness api_error 429: .* \| unpushed work not saved: unpushed-work\.patch \(upload failed\)$/)
+    const tries = (run) => artifacts(run).filter((c) => c.body.startsWith('From ')).length
+    assert.equal(tries(r), 1)
+    let first = true
+    const hang = (url) => url === '/box/artifact' && first && !(first = false)
+    const o2 = clone(threeKinds)
+    const r2 = await runBox({ ...limited, payload, setup: o2.setup, gateway: hang })
+    assert.match(result(r2), /unpushed work not saved: unpushed-work\.patch \(upload failed\)$/)
+    assert.equal(tries(r2), 1)
+  })
+
+  // macOS refuses a file name that is not UTF-8.
+  const bytesTest = (name, fn) => test(name, { skip: process.platform === 'darwin' && 'file names are UTF-8 on macOS' }, fn)
+  const bytes = (dir, f) => Buffer.concat([Buffer.from(`${dir}/`), Buffer.from(f, 'latin1')])
+  const putBytes = (dir, files) => {
+    for (const [f, text] of Object.entries(files)) {
+      if (f.includes('/')) mkdirSync(bytes(dir, f.slice(0, f.lastIndexOf('/'))), { recursive: true })
+      writeFileSync(bytes(dir, f), text)
+    }
+  }
+  const patchText = (r) => patches(r).map((f) => readFileSync(join(r.work, 'artifacts', f), 'latin1')).join('') + artifacts(r).map((c) => c.body).join('')
+
+  for (const committed of [true, false]) {
+    const how = committed ? 'committed' : 'uncommitted'
+    bytesTest(`F9: a secret or a .env under a name that is not UTF-8 stays out, the rest is saved (${how})`, async () => {
+      const token = `ghp_${'Ab1'.repeat(12)}`
+      const o = clone((repo) => {
+        putBytes(repo, { 'caf\xe9.txt': `auth=${token}\n`, 'box\xe9.txt': 'auth=box-token\n', 'd\xe9/.env': 'K=sekret\n', 'd\xe9/ok.txt': 'ok in d\n', 'ok.txt': 'ok\n' })
+        if (committed) commit(repo, {})
+      })
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.doesNotMatch(patchText(r), /ghp_|box-token|sekret|\.env/)
+      const c = restore(r, o)
+      assert.equal(c.read('ok.txt'), 'ok\n')
+      assert.equal(readFileSync(bytes(c.fresh, 'd\xe9/ok.txt'), 'utf8'), 'ok in d\n')
+      for (const f of ['caf\xe9.txt', 'box\xe9.txt', 'd\xe9/.env']) assert.equal(existsSync(bytes(c.fresh, f)), false, f)
+      assert.match(result(r), /; not saved: 3 credential file\(s\)$/)
+    })
+
+    bytesTest(`F9: a 12 MB file whose name is not UTF-8 does not take the rest with it (${how})`, async () => {
+      const o = clone((repo) => {
+        putBytes(repo, { 'big\xe9.bin': randomBytes(12 * 1024 * 1024), 'ok.txt': 'ok\n' })
+        if (committed) commit(repo, {})
+      })
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      const c = restore(r, o)
+      assert.equal(c.read('ok.txt'), 'ok\n')
+      assert.equal(existsSync(bytes(c.fresh, 'big\xe9.bin')), false)
+      assert.match(result(r), /; not saved: 1 file\(s\) over the upload limit$/)
+    })
+  }
+
+  bytesTest('F9: no patch at all if a file with a secret has a name git cannot be told', async () => {
+    // Git reads the names on its stdin line by line, so this one cannot be named there.
+    for (const [f, text] of [['caf\xe9\n.txt', `auth=ghp_${'Ab1'.repeat(12)}\n`], ['d\xe9\n/.env', 'K=sekret\n']]) {
+      const o = clone((repo) => {
+        putBytes(repo, { [f]: text, 'ok.txt': 'ok\n' })
+        commit(repo, {})
+      })
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.deepEqual(patches(r), [])
+      assert.doesNotMatch(patchText(r), /ghp_|sekret/)
+      assert.match(result(r), / \| unpushed work not saved: 1 commit\(s\) and any uncommitted files \(files could not be left out\), 1 credential file\(s\)$/)
+    }
+  })
+
+  test('F9: the last check stops a patch that still has a secret or a credential file, whatever git left in', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'i152-git-'))
+    // A git that ignores what it is told to leave out.
+    writeFileSync(join(bin, 'git'), `#!/bin/bash
+args=()
+for a in "$@"; do case "$a" in ':(exclude'*) ;; *) args+=("$a") ;; esac; done
+PATH='${process.env.PATH}' exec git "\${args[@]}"
+`, { mode: 0o755 })
+    for (const files of [{ 'leak.sh': `curl -H ghp_${'Ab1'.repeat(12)}\n` }, { '.env': 'K=sekret\n' }, { 'blob.bin': '\0box-token' }]) {
+      const o = clone((repo) => commit(repo, { ...files, 'ok.txt': 'ok\n' }))
+      const r = await runBox({ ...limited, env: { ...limited.env, PATH: `${bin}:${process.env.PATH}` }, payload, setup: o.setup })
+      assert.deepEqual(patches(r), [])
+      assert.equal(artifacts(r).filter((c) => c.body.startsWith('From ')).length, 0)
+      assert.match(result(r), / \| unpushed work not saved: 1 commit\(s\) and any uncommitted files \(files could not be left out\), 1 credential file\(s\)$/)
+    }
+  })
+
+  test('F10: files that git add cannot take are named in the result, the others are saved', async () => {
+    // Git refuses the name git~1 for root too, who can read a file of mode 000.
+    const unreadable = (repo) => (put(repo, { 'a.txt': 'edited\n', 'new.txt': 'new\n' }), chmodSync(join(repo, 'a.txt'), 0), chmodSync(join(repo, 'new.txt'), 0))
+    for (const bad of [(repo) => put(repo, { 'git~1': 'x\n' }), ...(process.getuid() ? [unreadable] : [])]) {
+      const o = clone((repo) => (put(repo, { 'ok.txt': 'ok\n' }), bad(repo)))
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.equal(restore(r, o).read('ok.txt'), 'ok\n')
+      assert.match(result(r), /; not saved: some uncommitted files \(git add failed\)$/)
+    }
+    const o = clone((repo) => put(repo, { 'git~1': 'x\n' }))
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.match(result(r), / \| unpushed work not saved: some uncommitted files \(git add failed\)$/)
+  })
+
+  test('F11: a directory git cannot read is named in the result, the rest is saved', async () => {
+    const locked = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'locked/work.txt': 'w\n' }), chmodSync(join(repo, 'locked'), 0o300))
+    const src = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'src/one.txt': 'edited\n' }), chmodSync(join(repo, 'src'), 0))
+    const staged = (repo) => (put(repo, { 'ok.txt': 'ok\n', 'build/keep.js': 'k\n' }), git(repo, 'add', '-f', 'build'), chmodSync(join(repo, 'build'), 0))
+    // Root can read every directory: there, a git that prints the same warnings and exits 0.
+    const warns = (kind, line) => {
+      const bin = mkdtempSync(join(tmpdir(), 'i152-git-'))
+      writeFileSync(join(bin, 'git'), `#!/bin/bash
+case " $* " in *' ls-files ${kind} '*) echo "${line}" >&2 ;; esac
+PATH='${process.env.PATH}' exec git "$@"
+`, { mode: 0o755 })
+      return { PATH: `${bin}:${process.env.PATH}` }
+    }
+    const ok = (repo) => put(repo, { 'ok.txt': 'ok\n' })
+    const cases = process.getuid()
+      ? [[locked, {}], [src, {}], [staged, {}]]
+      : [[ok, warns('-o', "warning: could not open directory 'locked/': Permission denied")], [ok, warns('-m', "error: cannot lstat 'src/one.txt': Permission denied")]]
+    for (const [change, env] of cases) {
+      const o = clone(change, { files: { '.gitignore': 'build/\n', 'src/one.txt': '1\n' } })
+      const r = await runBox({ ...limited, env: { ...limited.env, ...env }, payload, setup: o.setup })
+      for (const d of ['locked', 'src', 'build']) if (existsSync(join(o.repo, d))) chmodSync(join(o.repo, d), 0o755)
+      assert.equal(restore(r, o).read('ok.txt'), 'ok\n')
+      assert.match(result(r), /; not saved: some uncommitted files \(could not be read\)$/)
+    }
+  })
+
+  const ignoring = (more) => ({ files: { '.gitignore': 'ignored.txt\nbuild/\n', 'src/app.js': 'app\n', ...more } })
+
+  test('F12: a file staged with git add -f comes back, also as the only change; what is only ignored does not', async () => {
+    for (const alone of [false, true]) {
+      const o = clone((repo) => {
+        if (!alone) put(repo, { 'a.txt': 'edited\n' })
+        put(repo, { 'build/keep.js': 'staged\n', 'build/out.js': 'output\n' })
+        git(repo, 'add', '-f', 'build/keep.js')
+        put(repo, { 'build/keep.js': 'edited since\n' })
+      }, ignoring())
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      const c = restore(r, o)
+      assert.equal(c.read('build/keep.js'), 'edited since\n')
+      assert.equal(c.has('build/out.js'), false)
+      if (!alone) assert.equal(c.read('a.txt'), 'edited\n')
+      assert.doesNotMatch(result(r), /not saved/)
+      assert.match(git(o.repo, 'status', '--porcelain'), /^AM build\/keep\.js$/m, "the clone's own index is untouched")
+    }
+  })
+
+  test('F12: a file moved into an ignored directory with git mv comes back there', async () => {
+    const o = clone((repo) => (mkdirSync(join(repo, 'build')), git(repo, 'mv', 'src/app.js', 'build/app.js')), ignoring())
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    const c = restore(r, o)
+    assert.equal(c.read('build/app.js'), 'app\n')
+    assert.equal(c.has('src/app.js'), false)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('F12: staged ignored files pass the same credential, size and secret filters', async () => {
+    const o = clone((repo) => {
+      put(repo, { 'build/keep.js': 'keep\n', 'build/.env': 'K=sekret\n', 'build/leak.sh': `curl -H ghp_${'Ab1'.repeat(12)}\n`, 'build/big.bin': randomBytes(11 * 1024 * 1024) })
+      git(repo, 'add', '-f', 'build')
+    }, ignoring())
+    const r = await runBox({ ...limited, payload, setup: o.setup })
+    assert.doesNotMatch(readFileSync(join(r.work, 'artifacts/unpushed-work.patch'), 'utf8'), /sekret|ghp_|\.env/)
+    const c = restore(r, o)
+    assert.equal(c.read('build/keep.js'), 'keep\n')
+    for (const f of ['build/.env', 'build/leak.sh', 'build/big.bin']) assert.equal(c.has(f), false, f)
+    assert.match(result(r), /; not saved: 1 file\(s\) over the upload limit, 2 credential file\(s\)$/)
+  })
+
+  test('an edited credential file below an ignored directory is only counted, not called a failed git add', async () => {
+    for (const bad of [false, true]) {
+      const o = clone((repo) => put(repo, { 'build/.env': 'K=sekret\n', 'ok.txt': 'ok\n', ...(bad && { 'git~1': 'x\n' }) }), ignoring({ 'build/.env': 'K=\n' }))
+      const r = await runBox({ ...limited, payload, setup: o.setup })
+      assert.equal(restore(r, o).read('ok.txt'), 'ok\n')
+      assert.match(result(r), bad ? /; not saved: some uncommitted files \(git add failed\), 1 credential file\(s\)$/ : /; not saved: 1 credential file\(s\)$/)
+    }
+  })
+
+  test('a symlink in WORKDIR to a clone outside it is not followed', async () => {
+    const outside = clone(threeKinds)
+    const o = clone(threeKinds)
+    const setup = (work) => {
+      const elsewhere = join(work, '..', 'elsewhere')
+      mkdirSync(elsewhere)
+      outside.setup(elsewhere)
+      symlinkSync(outside.repo, join(work, 'a-link'))
+      o.setup(work)
+    }
+    const r = await runBox({ ...limited, payload, setup })
+    assert.deepEqual(patches(r), ['unpushed-work.patch'])
+    assertThreeKinds(r, o)
+    assert.doesNotMatch(result(r), /not saved/)
+  })
+
+  test('limit errors name the reset time in either form; a long stderr does not push the patch out of 500 chars', async () => {
+    const epoch = await runBox({ mode: 'result', env: { ...NO_LIMIT, FAKE_ONCE_RESULT: JSON.stringify({ type: 'result', is_error: true, api_error_status: null, result: 'Claude AI usage limit reached|1760000000' }) } })
+    assert.equal(result(epoch), 'harness api_error rate_limit: Claude AI usage limit reached|1760000000 | resets 2025-10-09T08:53:20.000Z')
+    const o = clone(threeKinds)
+    const r = await runBox({ mode: 'crash', env: { ...NO_LIMIT, CLAUDE_BIN: `/nonexistent/${'c'.repeat(200)}/${'c'.repeat(200)}` }, payload, setup: o.setup })
+    assert.match(result(r), /^harness exited \d+: .* \| unpushed work saved: unpushed-work\.patch on commit [0-9a-f]{40} \(git am --keep-cr\)$/s)
+    assert.ok(result(r).length <= 500, String(result(r).length))
+  })
+
+  test('a done the server refuses is a failed run too', async () => {
+    let n = 0
+    const o = clone(threeKinds)
+    const gateway = (url, res) => url === '/box/complete' && !n++ && (res.end('{"ok":false,"error":"proof_unverified","detail":"target down"}'), true)
+    const r = await runBox({ env: NO_LIMIT, payload, setup: o.setup, gateway })
+    assert.equal(r.completes.length, 2, r.out)
+    assert.match(r.completes[1].result, /^proof_unverified: target down \| unpushed work saved: /)
   })
 })

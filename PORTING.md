@@ -116,7 +116,44 @@ on the task payload with the proof contract appended, reports via
 `harness api_error <kind>` for a spend cap, rate limit, auth or API error (all
 match the worker's route-health regex `^harness api_error`), `harness <kind>`
 for another error result (`context_overflow`, `unknown_error`), else
-`harness exited <code>` with the stderr tail.
+`harness exited <code>` with the stderr tail. A spend cap or rate limit also
+names its kind and, if the error gives one, the reset time.
+
+Unpushed work (issue #152): when a run with a `repo` fails, the runner itself
+(no model call, no push) saves what the remote does not have to
+`artifacts/unpushed-work.patch`: the unpushed commits, then the uncommitted and
+new files as one last commit. Other local branches and stashes get
+`unpushed-work-2.patch` and so on, at most five patches. The result names each
+patch and its base commit (`unpushed work saved: unpushed-work.patch on commit
+<sha> (git am --keep-cr)`). To continue the work in a fresh clone:
+`git checkout -b <branch> <sha> && git am --keep-cr unpushed-work.patch`.
+Commits that include a merge, or whose messages `git am` would misread, are
+squashed into one. A clone with nothing unpushed adds no artifact.
+- Other clones: linked worktrees, submodules and untracked clones inside the clone
+  count as clones of their own, with their own patch. New files in a stash
+  (`git stash -u`) are part of its patch.
+- Time: at most 20 s to build the patches and 15 s to upload them, one attempt per
+  patch, less when a power-off is scheduled (half of `LIMIT_LEAD_MS` stays for
+  `/box/complete`). What does not fit is named in the result; the task completes
+  either way. A run whose harness succeeded has none of these bounds.
+- Left out: files git ignores, credential files by name (`.env`, `.npmrc`,
+  `*.pem`, `.mcp.json`, ...), and any file with a secret this box holds or a
+  token-shaped string on any line of its diff: added, removed or context, also if
+  the remote already has it. A commit message with one is replaced: the commits are
+  squashed. Remote URLs are never written or logged, and a token in one counts as a
+  secret. A secret inside a compressed or encoded file is not detected. The result
+  counts the files left out. If such a file cannot be left out, the patch is not
+  written or uploaded, and the result says so. A symlink in `WORKDIR` to a clone
+  outside it is not followed.
+- Size: patches keep to the 10 MB upload cap, commits first. Files over 10 MB are
+  left out whatever the size of their diff, then the largest until the patch fits;
+  the result counts them.
+- Time limit: at the scheduled `shutdown -h` systemd ends the runner with
+  SIGTERM, which used to lose everything not pushed. The runner now stops the
+  harness of a `repo` task `LIMIT_LEAD_MS` (default 90 s) before it, saves the
+  work and completes the task as `box time limit: ...`. The schedule itself is
+  not touched. A box stopped from outside without that schedule still loses its
+  unpushed work.
 
 Bake into the AMI:
 - Node 20+, git, the Claude Code CLI (plus `claude login` state or an
