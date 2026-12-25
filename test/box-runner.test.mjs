@@ -16,10 +16,11 @@ const FAKE = join(ROOT, 'test/fixtures/fake-claude-once.mjs')
 // Runs box-runner for one task; resolves with the gateway calls, the fake
 // harness's spawn records and the runner's output once the runner exits.
 // A `slow` harness stalls until the gateway gets a stuck note.
-async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup, resumed } = {}) {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-')))
+// `home` reuses an earlier run's home (a restarted runner), `onCall(call, child)`
+// sees each gateway call, `gateway(url, res, polls)` may answer one itself (true).
+async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-runner.mjs'), payload = { prompt: 'do it', proof_contract: 'free text' }, envelope, setup, resumed, home = realpathSync(mkdtempSync(join(tmpdir(), 'dmn8-'))), onCall, gateway } = {}) {
   const work = join(home, 'work')
-  mkdirSync(work)
+  mkdirSync(work, { recursive: true })
   setup?.(work)
   const bin = join(home, 'claude')
   writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`)
@@ -34,6 +35,8 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
       const json = req.headers['content-type'] === 'application/json'
       calls.push({ path: req.url, body: json ? JSON.parse(body) : body })
       if (calls.at(-1).body.note?.startsWith('⚠️ possibly stuck')) writeFileSync(join(home, 'stuck'), '')
+      onCall?.(calls.at(-1), child)
+      if (gateway?.(req.url, res, polls)) return void (req.url === '/box/poll' && polls++)
       const reply = (o) => res.end(JSON.stringify(o))
       if (req.url === '/box/inference-auth') return reply({ ok: true, secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'tok', CPA_API_KEY: 'cpa', AGY_ACP_TOKEN: JSON.stringify({ token: { refresh_token: 'fake-agy-refresh' }, auth_method: 'oauth-personal' }) }, versions: { AGY_ACP_TOKEN: 7, CPA_AUTH_CODEX: 3 } })
       if (req.url === '/box/inference-auth/update') return reply({ ok: true, updated: Object.keys(calls.at(-1).body.secrets ?? {}), versions: { AGY_ACP_TOKEN: 8 } })
@@ -62,13 +65,13 @@ async function runBox({ mode = 'success', env = {}, runner = join(ROOT, 'box-run
   let out = ''
   child.stdout.on('data', (d) => (out += d))
   child.stderr.on('data', (d) => (out += d))
-  const code = await new Promise((r) => child.on('exit', r))
+  const [code, signal] = await new Promise((r) => child.on('exit', (...a) => r(a)))
   server.close()
   const log = join(home, 'once.log')
   const spawns = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []
   const completes = calls.filter((c) => c.path === '/box/complete').map((c) => c.body)
   const notes = calls.filter((c) => c.path === '/box/report').map((c) => c.body.note)
-  return { code, out, home, work, bin, calls, spawns, completes, notes }
+  return { code, signal, out, home, work, bin, calls, spawns, completes, notes }
 }
 
 describe('AC1: exit reasons and results from the fake harness', () => {
@@ -778,5 +781,197 @@ describe('box-runner restart resilience', () => {
     const spawns = readFileSync(join(home, 'once.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.ok(spawns[0].argv.includes('--resume'), spawns[0].argv)
     assert.ok(spawns[0].argv.includes('sess-abc12345'), spawns[0].argv)
+  })
+})
+
+describe('ISSUE-146: every restart reports its reason', () => {
+  const reasons = (r) => r.notes.filter((n) => n.startsWith('restart reason: '))
+  const counted = (r) => r.notes.filter((n) => n.startsWith('runner restarted')) // what the gateway adds to restart_count
+  const stateOf = (r) => JSON.parse(readFileSync(join(r.work, '.fermi-runner-state.json'), 'utf8'))
+
+  // A box whose /proc values and systemd journal the test sets.
+  function fakeBox({ oomKills = 0, availMb = 9000, boot = 'boot-1', journal } = {}) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i146-')))
+    const proc = join(dir, 'proc')
+    mkdirSync(join(proc, 'sys/kernel/random'), { recursive: true })
+    const set = (o) => {
+      if (o.oomKills !== undefined) writeFileSync(join(proc, 'vmstat'), `pgfault 1\noom_kill ${o.oomKills}\n`)
+      if (o.availMb !== undefined) writeFileSync(join(proc, 'meminfo'), `MemTotal: 16000000 kB\nMemAvailable:   ${o.availMb * 1024} kB\n`)
+      if (o.boot !== undefined) writeFileSync(join(proc, 'sys/kernel/random/boot_id'), `${o.boot}\n`)
+      if (o.journal !== undefined) writeFileSync(join(dir, 'journal'), o.journal.map((l) => `${l}\n`).join(''))
+    }
+    set({ oomKills, availMb, boot, journal })
+    // Without a journal the stub fails, as on a box with no systemd.
+    writeFileSync(join(dir, 'journalctl'), `#!/bin/sh\necho "$@" > "${dir}/journal-args"\nexec cat "${dir}/journal"\n`)
+    chmodSync(join(dir, 'journalctl'), 0o755)
+    return { dir, set, env: { PATH: `${dir}:${process.env.PATH}`, PROC_DIR: proc, SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' } }
+  }
+
+  // First run: the runner gets `signal` while its harness works. Second: systemd's restart.
+  async function killAndRestart(signal, box, between) {
+    const first = await runBox({
+      mode: 'slow',
+      env: { ...box.env, PROGRESS_MS: '50' },
+      onCall: (c, child) => c.body.note?.startsWith('working: turns=2') && child.kill(signal),
+    })
+    writeFileSync(join(first.home, 'stuck'), '') // lets an orphaned harness end
+    assert.equal(first.signal, signal, first.out)
+    assert.deepEqual(first.completes, [])
+    assert.deepEqual(reasons(first), [])
+    box.set(between)
+    const second = await runBox({ home: first.home, env: box.env, resumed: true })
+    assert.equal(second.completes[0].status, 'done', second.out)
+    assert.equal(counted(second).length, 1, second.notes.join('\n'))
+    return second
+  }
+
+  test('SIGKILL by the OOM killer: the signal comes from the journal, the hit from the kernel counter', async () => {
+    const box = fakeBox({ oomKills: 3 })
+    const r = await killAndRestart('SIGKILL', box, {
+      oomKills: 4,
+      availMb: 12000,
+      journal: ['Started fermi-runner.service - Fermi cloud-box runner.', 'fermi-runner.service: Main process exited, code=killed, status=9/KILL', "fermi-runner.service: Failed with result 'signal'."],
+    })
+    assert.equal(reasons(r).length, 1, r.notes.join('\n'))
+    assert.match(reasons(r)[0], /^restart reason: path=runner-died; signal=SIGKILL; oom=yes; mem_available=9000MB before, 12000MB now of \d+MB; during=harness; systemd=signal$/)
+    assert.match(readFileSync(join(box.dir, 'journal-args'), 'utf8'), /^-b -q --no-pager -o cat --since=@\d+ _PID=1 UNIT=fermi-runner\.service$/m)
+  })
+
+  test('SIGTERM from systemd after a child was OOM-killed (OOMPolicy=stop): still dies of SIGTERM, reported as oom', async () => {
+    const r = await killAndRestart('SIGTERM', fakeBox(), {
+      journal: [
+        'fermi-runner.service: A process of this unit has been killed by the OOM killer.',
+        'fermi-runner.service: Main process exited, code=killed, status=15/TERM',
+        "fermi-runner.service: Failed with result 'oom-kill'.",
+      ],
+    })
+    assert.match(reasons(r)[0], /^restart reason: path=runner-signal; signal=SIGTERM; oom=yes; .*; during=harness; systemd=oom-kill$/)
+  })
+
+  test("the runner's own heap limit (V8 aborts): SIGABRT, no OOM kill", async () => {
+    const r = await killAndRestart('SIGABRT', fakeBox(), {
+      journal: ['fermi-runner.service: Main process exited, code=dumped, status=6/ABRT', "fermi-runner.service: Failed with result 'core-dump'."],
+    })
+    assert.match(reasons(r)[0], /^restart reason: path=runner-died; signal=SIGABRT; oom=no; .*; during=harness; systemd=core-dump$/)
+  })
+
+  test('nothing readable (no journal, no kernel counter): unknown, not a guess', async () => {
+    const box = fakeBox()
+    rmSync(join(box.dir, 'proc/vmstat'))
+    const r = await killAndRestart('SIGKILL', box, {})
+    assert.match(reasons(r)[0], /^restart reason: path=runner-died; exit=unknown; oom=unknown; .*; during=harness$/)
+  })
+
+  test('box reboot mid-task: path=box-reboot, and the old OOM counter is not compared', async () => {
+    const r = await killAndRestart('SIGKILL', fakeBox({ oomKills: 5 }), { boot: 'boot-2', oomKills: 0, journal: [] })
+    assert.match(reasons(r)[0], /^restart reason: path=box-reboot; exit=unknown; oom=unknown; .*; during=harness$/)
+  })
+
+  test('uncaught exception: exit 1 with the error class and code, not its message', async () => {
+    const box = fakeBox({ journal: [] })
+    const codex = { ...box.env, ROUTE: 'codex', CPA_DIR: join(box.dir, 'cpa'), CPA_BIN: '/nonexistent/cpa' }
+    const first = await runBox({ env: codex })
+    assert.equal(first.code, 1, first.out)
+    const r = await runBox({ home: first.home, env: { ...codex, CPA_BIN: '/usr/bin/true' } })
+    assert.equal(reasons(r).length, 1, r.notes.join('\n'))
+    assert.match(reasons(r)[0], /^restart reason: path=uncaughtException; exit=1; oom=no; .*; during=start; error=Error ENOENT$/)
+    assert.equal(counted(r).length, 0, 'not a resume: the gateway count is left alone')
+  })
+
+  test('main() error in a crash loop: a runner that dies before it can report passes the first reason on', async () => {
+    const box = fakeBox({ journal: [] })
+    const down = (url, res) => url === '/box/inference-auth' && (res.end(JSON.stringify({ ok: false, error: 'sekret-detail' })), true)
+    const first = await runBox({ env: box.env, gateway: down })
+    assert.equal(first.code, 1, first.out)
+    const mute = (url, res, polls) => (url === '/box/report' ? (res.end('{"ok":false}'), true) : down(url, res, polls))
+    const second = await runBox({ home: first.home, env: box.env, gateway: mute })
+    assert.equal(second.code, 1, second.out)
+    const third = await runBox({ home: first.home, env: box.env })
+    assert.equal(reasons(third).length, 2, third.notes.join('\n'))
+    for (const n of reasons(third)) {
+      assert.match(n, /^restart reason: path=runner-error; exit=1; oom=no; .*; during=start; error=Error at box-runner\.mjs:\d+$/)
+      assert.doesNotMatch(n, /sekret/)
+    }
+    assert.deepEqual(stateOf(third).unreported, [])
+  })
+
+  test('started again after its own power-off: path=power-off', async () => {
+    const box = fakeBox({ journal: [] })
+    const first = await runBox({ env: box.env })
+    assert.equal(first.code, 0, first.out)
+    const r = await runBox({ home: first.home, env: box.env })
+    assert.match(reasons(r)[0], /^restart reason: path=power-off; exit=0; oom=no; .*; during=finish$/)
+  })
+
+  test('corrective rerun starts a second agent process: one reason, sent before it, not counted as a runner restart', async () => {
+    const r = await runBox({ env: fakeBox().env, payload: { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
+    assert.equal(r.spawns.length, 2, r.out)
+    assert.equal(reasons(r).length, 1, r.notes.join('\n'))
+    assert.match(reasons(r)[0], /^restart reason: path=proof-rerun; exit=0; oom=no; mem_available=9000MB before, 9000MB now of \d+MB; during=harness; ended_by=harness-exit$/)
+    assert.equal(counted(r).length, 0)
+  })
+
+  // An ACP agent whose turn ends with a subagent still running, which then says nothing.
+  const acpBin = (dir, { before = '', update }) => {
+    const bin = join(dir, 'antigravity')
+    writeFileSync(
+      bin,
+      `#!${process.execPath}
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const update = (u) => out({ jsonrpc: '2.0', method: 'session/update', params: { update: u } })
+require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method } = JSON.parse(l)
+  if (method === 'session/prompt') { ${before}; update(${JSON.stringify(update)}) }
+  out({ jsonrpc: '2.0', id, result: method === 'session/new' ? { sessionId: 's1' } : { stopReason: 'end_turn' } })
+})
+`,
+    )
+    chmodSync(bin, 0o755)
+    return bin
+  }
+
+  test('ACP idle timer ends the agent, then the corrective rerun: the reason names the timer', async () => {
+    const box = fakeBox()
+    const AGY_BIN = acpBin(box.dir, { update: { sessionUpdate: 'tool_call', title: 'invoke_subagent' } })
+    const r = await runBox({ env: { ...box.env, ROUTE: 'antigravity', AGY_BIN, ACP_ASYNC_IDLE_MS: '100' }, payload: { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
+    assert.equal(reasons(r).length, 1, r.out)
+    assert.match(reasons(r)[0], /^restart reason: path=proof-rerun; exit=0; .*; ended_by=acp-idle-timer$/)
+  })
+
+  test('fix: a bare `null` line from the ACP agent is skipped, it does not crash the runner', async () => {
+    const box = fakeBox()
+    const AGY_BIN = acpBin(box.dir, { before: 'out(null)', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: ok' } } })
+    const r = await runBox({ env: { ...box.env, ROUTE: 'antigravity', AGY_BIN } })
+    assert.equal(r.code, 0, r.out)
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'ok', inference_cost_usd: 0 }])
+  })
+
+  test('fix: `artifacts` left as a file does not crash the runner before /box/complete', async () => {
+    const r = await runBox({ env: fakeBox().env, setup: (work) => writeFileSync(join(work, 'artifacts'), 'not a dir') })
+    assert.equal(r.code, 0, r.out)
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'shipped the fix', inference_cost_usd: 0.4321 }])
+  })
+
+  test('fix: a lost reply to the claiming poll is not a restart: own note, no count, no resume prompt', async () => {
+    const task = { id: 't1', payload: JSON.stringify({ prompt: 'do it', proof_contract: 'free text' }) }
+    const gateway = (url, res, polls) => {
+      if (url !== '/box/poll') return false
+      if (polls === 0) res.destroy()
+      else res.end(JSON.stringify({ task, resumed: true }))
+      return true
+    }
+    const r = await runBox({ env: fakeBox().env, gateway })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.equal(counted(r).length, 0, r.notes.join('\n'))
+    assert.equal(r.notes[0], 'poll reply lost; first run of t1, route=claude')
+    assert.ok(r.notes.includes('claimed t1; leasing 0 session(s)'), r.notes.join('\n'))
+    assert.doesNotMatch(r.spawns[0].prompt, /RESUME NOTICE/)
+  })
+
+  test('normal runs send exactly the notes they sent before', async () => {
+    const ok = await runBox({ env: fakeBox().env })
+    assert.deepEqual(ok.notes, ['runner up, route=claude', 't1: UNSIGNED TASK ACCEPTED (grace mode: FERMI_ENVELOPE_ENFORCE is not 1)', 'claimed t1; leasing 0 session(s)', 'leased 0: none; helper=n/a; spawning'])
+    const failed = await runBox({ mode: 'crash', env: fakeBox().env })
+    assert.deepEqual(failed.notes, ok.notes)
   })
 })
