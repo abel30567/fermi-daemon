@@ -537,6 +537,7 @@ let missionModel = null // per-mission model override from the task payload
 let missionEffort = null // per-mission effort level from the task payload
 let effortReported = false // reruns apply the same level: one note is enough
 let policy = null // the OS sandbox the harness runs in (runPolicy), set per task
+let turn = null // the running harness turn: { notify(text) → false if it cannot take a notice yet }
 
 // The `effort` contract with the worker (fermi-mcp#104), declared on every poll.
 const EFFORT_LEVELS = ['low', 'medium', 'high']
@@ -648,6 +649,9 @@ function runAntigravityAcp(prompt) {
 		let asyncDoneTimer = null
 		let asyncIdleTimer = null
 		let asyncStopReason = 'end_turn'
+		let sessionId = null
+		let prompted = false
+		let notice = null
 		const pending = new Map()
 
 		const reporter = setInterval(() => {
@@ -838,6 +842,70 @@ function runAntigravityAcp(prompt) {
 			if (!settled) finish({ code: code ?? 1, resultEvent: null, err })
 		})
 
+		const failAcp = (e) => {
+			if (settled) return
+			const detail = acpErrorDetail(e)
+			finish({
+				code: 1,
+				resultEvent: {
+					type: 'result',
+					subtype: 'error',
+					is_error: true,
+					api_error_status: acpErrorStatus(detail),
+					result: detail,
+				},
+				err,
+			})
+		}
+
+		const ask = async (text) => {
+			prompted = true
+			const promptRes = await rpc('session/prompt', {
+				sessionId,
+				prompt: [{ type: 'text', text }],
+			}).catch((e) => {
+				// An agent may answer session/cancel with an error on the cancelled prompt.
+				if (!notice || text === notice) throw e
+				return { stopReason: 'cancelled' }
+			})
+			const stopReason = promptRes?.stopReason ?? 'end_turn'
+			const ok = stopReason === 'end_turn' || stopReason === 'stop_sequence'
+			// Cancelled for the notice, unless the agent had just finished.
+			if (notice && text !== notice && !(ok && hasResultSinceAsync())) return askNotice()
+			// Antigravity 1.5+ runs invoke_subagent asynchronously: the initial
+			// session/prompt returns end_turn while subagents are still running,
+			// then auto-wakes the parent turn via session/update as they finish.
+			// Stay alive until a RESULT: line arrives after the last subagent call.
+			if (ok && sawAsyncTool && !hasResultSinceAsync()) {
+				waitingAsync = true
+				asyncStopReason = stopReason
+				armAsyncTimers(false)
+				return
+			}
+			finishSuccess(stopReason)
+		}
+
+		const askNotice = () => {
+			waitingAsync = false
+			clearTimeout(asyncDoneTimer)
+			clearTimeout(asyncIdleTimer)
+			sawAsyncTool = false
+			lastAsyncIdx = 0
+			assistantText = ''
+			return ask(notice)
+		}
+
+		// ACP takes one prompt at a time: cancel the turn, then prompt the same session.
+		turn = {
+			notify: (text) => {
+				if (!prompted || settled) return false
+				notice = text
+				send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })
+				if (waitingAsync) askNotice().catch(failAcp) // no prompt is open that would answer
+				return true
+			},
+		}
+
 		;(async () => {
 			try {
 				await rpc('initialize', {
@@ -857,7 +925,7 @@ function runAntigravityAcp(prompt) {
 						},
 					],
 				})
-				const sessionId = sess?.sessionId
+				sessionId = sess?.sessionId
 				if (!sessionId) throw new Error('session/new returned no sessionId')
 				let configOptions = sess.configOptions
 				const setOption = async (configId, value) => {
@@ -892,37 +960,9 @@ function runAntigravityAcp(prompt) {
 					if (current !== level.id) fail(`the session reports thought_level ${current ?? 'unknown'} after setting ${level.id}`)
 					await reportEffort(current, 'antigravity thought_level')
 				}
-				const promptRes = await rpc('session/prompt', {
-					sessionId,
-					prompt: [{ type: 'text', text: prompt }],
-				})
-				const stopReason = promptRes?.stopReason ?? 'end_turn'
-				const ok = stopReason === 'end_turn' || stopReason === 'stop_sequence'
-				// Antigravity 1.5+ runs invoke_subagent asynchronously: the initial
-				// session/prompt returns end_turn while subagents are still running,
-				// then auto-wakes the parent turn via session/update as they finish.
-				// Stay alive until a RESULT: line arrives after the last subagent call.
-				if (ok && sawAsyncTool && !hasResultSinceAsync()) {
-					waitingAsync = true
-					asyncStopReason = stopReason
-					armAsyncTimers(false)
-					return
-				}
-				finishSuccess(stopReason)
+				await ask(prompt)
 			} catch (e) {
-				if (settled) return
-				const detail = acpErrorDetail(e)
-				finish({
-					code: 1,
-					resultEvent: {
-						type: 'result',
-						subtype: 'error',
-						is_error: true,
-						api_error_status: acpErrorStatus(detail),
-						result: detail,
-					},
-					err,
-				})
+				failAcp(e)
 			}
 		})()
 	})
@@ -952,6 +992,7 @@ function runHarness(prompt, resumeSessionId = null) {
 			env,
 			stdio: ['pipe', 'pipe', 'pipe'],
 		})
+		const proc = child
 		child.stdin.on('error', () => {})
 		let err = ''
 		let buf = ''
@@ -961,6 +1002,8 @@ function runHarness(prompt, resumeSessionId = null) {
 		let lastActivity = Date.now()
 		let stuckNoted = false
 		let sessionSaved = false
+		let notice = null // { text, sessionId } once this turn is stopped to give it a notice
+		let finished = false
 
 		child.stdout.on('data', (d) => {
 			buf += d
@@ -1005,10 +1048,25 @@ function runHarness(prompt, resumeSessionId = null) {
 		}, PROGRESS_MS)
 
 		const finish = (payload) => {
+			if (finished) return
+			finished = true
 			clearInterval(reporter)
 			child = null
-			resolvePromise(payload)
+			// Stopped for the notice, unless it had just finished or the limit came first.
+			const resume = notice && turn === self && payload.code !== 0
+			resolvePromise(resume ? runHarness(notice.text, notice.sessionId) : payload)
 		}
+		// `claude -p` reads its prompt until stdin closes and takes nothing after that:
+		// stop the turn, then resume the same session with the notice as its prompt.
+		const self = (turn = {
+			notify: (text) => {
+				const sessionId = sessionSaved ? readSavedSessionId() : null
+				if (finished || !sessionId) return false
+				notice = { text, sessionId }
+				stopChild(proc, () => finish({ code: null, resultEvent, err }))
+				return true
+			},
+		})
 		child.on('error', (e) => finish({ code: 127, resultEvent: null, err: String(e) }))
 		child.on('close', (code) => finish({ code, resultEvent, err }))
 		child.stdin.write(prompt)
@@ -1326,8 +1384,11 @@ async function uploadArtifacts(proofFile, until = Infinity) {
 // the box's power-off is near. Any failure here ends as words in the result.
 const SAVE_WORK_MS = 20_000
 const SAVE_UPLOAD_MS = 15_000
-const LIMIT_LEAD_MS = Number(cfg.LIMIT_LEAD_MS ?? 90_000) // stop the harness this long before the scheduled power-off
+const LIMIT_LEAD_MS = Number(cfg.LIMIT_LEAD_MS ?? 90_000) // stop the harness this long before the time limit (timeLeftMs)
 const LIMIT_RESERVE_MS = LIMIT_LEAD_MS / 2 // of that, kept for /box/complete
+// The agent gets a notice this long before that stop, less for an agent with a short limit (#151).
+const TTL_MS = Number(cfg.TTL_SECONDS) * 1000 || 0
+const LIMIT_NOTICE_MS = Math.min(Number(cfg.LIMIT_NOTICE_MS ?? 8 * 60_000), TTL_MS / 4)
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024
 const GIT_MAX_BYTES = 64 * 1024 * 1024 // of one git command's output
 const PATCH_NAME = 'unpushed-work'
@@ -1341,6 +1402,25 @@ const CREDENTIAL_FILE =
 // The same shapes as scripts/scan-secrets.mjs, plus a password in a git URL.
 const SECRET_SHAPE =
 	/sk-ant-[A-Za-z0-9_-]{8,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}|-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\bBearer\s+[A-Za-z0-9._~+/-]{20,}|:\/\/(?:x-access-token|oauth2|git):[^\s/@]{8,}@/
+
+let agentLimit = null // when the agent's time limit ends (epoch ms), null if unknown
+let noticed = false // the agent was told that its time is nearly up
+
+/** The gateway's clean-up job ends the agent and its box at its first run after the agent's
+ *  created_at + TTL_SECONDS, minutes before the scheduled power-off. The gateway creates the
+ *  task just before the agent, so counting from the task ends a moment early, never late. */
+const agentLimitOf = (task) => (TTL_MS > 0 && Number.isFinite(task.created_at) ? task.created_at + TTL_MS : null)
+const agentTimeLeftMs = () => (agentLimit === null ? null : agentLimit - Date.now())
+
+/** Remaining ms until the agent's time limit or a scheduled power-off, whichever is first;
+ *  null if neither is known. */
+function timeLeftMs() {
+	const known = [agentTimeLeftMs(), pendingShutdownRemainingMs()].filter((ms) => ms !== null)
+	return known.length ? Math.min(...known) : null
+}
+
+const limitNotice = (left) =>
+	`TIME LIMIT NOTICE: your time is nearly up, you will be stopped in about ${Math.max(1, Math.floor((left - LIMIT_LEAD_MS) / 60_000))} minute(s). If you were in the middle of a turn, it was stopped to tell you this, and commands it was running may have ended. Start no new work. Now: 1) commit and push the work in progress to your branch, 2) write the required result file (see the proof contract) with what is done and what is still open, 3) finish, and end your final message with a line "RESULT: <one-sentence outcome>".`
 
 /** An Error whose message is safe to report: fixed words, no command output. */
 const saveError = (why) => Object.assign(new Error(why), { safe: true })
@@ -1820,7 +1900,7 @@ async function collectUnpushedWork(deadline) {
 async function saveUnpushedWork(payload) {
 	if (!payload.repo) return ''
 	try {
-		const rem = pendingShutdownRemainingMs()
+		const rem = timeLeftMs()
 		const until = rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS
 		if (until - Date.now() < 2000) return findRepos().length ? 'unpushed work not saved: out of time' : ''
 		// With little time left, a third of it stays for the upload.
@@ -1842,24 +1922,44 @@ async function saveUnpushedWork(payload) {
 	}
 }
 
-/** runHarness, stopped LIMIT_LEAD_MS before the box's scheduled power-off: at the power-off
- *  systemd ends the runner with SIGTERM, and a run still going then loses its work. */
-function runHarnessUntilLimit(payload, ...args) {
-	const run = runHarness(...args)
-	if (!payload.repo) return run
+/** End a harness process. One it left behind can hold its pipes open, so its `close` may
+ *  never come: `giveUp` runs after 5 s in any case. */
+function stopChild(proc, giveUp) {
+	proc?.kill('SIGTERM')
+	setTimeout(() => proc?.kill('SIGKILL'), 3000).unref()
+	setTimeout(giveUp, 5000).unref()
+}
+
+/** runHarness with an eye on the time limit: one notice to the agent LIMIT_NOTICE_MS before
+ *  the stop, and for a repo task the stop itself, LIMIT_LEAD_MS before the limit. After the
+ *  limit the box is ended from outside, and a run still going then loses its work. */
+function runHarnessUntilLimit(payload, prompt, ...args) {
+	const noticeDue = (left) => left !== null && left <= LIMIT_LEAD_MS + LIMIT_NOTICE_MS
+	const atStart = agentTimeLeftMs()
+	if (noticeDue(atStart)) {
+		// A rerun or a restarted runner this late: the new turn starts with the notice.
+		noticed = true
+		prompt += `\n\n${limitNotice(atStart)}`
+	}
+	const run = runHarness(prompt, ...args)
+	if (!payload.repo && agentLimit === null) return run
 	return new Promise((resolvePromise, reject) => {
-		let timeLimit = false
+		let timeLimit = null // which limit the harness was stopped for
 		const timer = setInterval(() => {
-			const rem = pendingShutdownRemainingMs()
+			const rem = payload.repo ? timeLeftMs() : null
+			const left = agentTimeLeftMs()
+			if (!noticed && noticeDue(left) && left > LIMIT_LEAD_MS && turn.notify(limitNotice(left))) {
+				noticed = true
+				const note = `time limit notice sent to the agent, ${Math.round(left / 1000)}s before its limit`
+				log(note)
+				api('/box/report', { note }).catch(() => {})
+			}
 			if (rem === null || rem > LIMIT_LEAD_MS) return
 			clearInterval(timer)
-			timeLimit = true
+			timeLimit = left !== null && left <= rem ? "agent's time limit" : 'scheduled power-off'
 			log(`box time limit in ${Math.round(rem / 1000)}s: stopping the harness`)
-			const proc = child
-			proc?.kill('SIGTERM')
-			setTimeout(() => proc?.kill('SIGKILL'), 3000).unref()
-			// A process the harness left behind can hold its pipes open: do not wait for that.
-			setTimeout(() => resolvePromise({ code: null, resultEvent: null, err: '', timeLimit }), 5000).unref()
+			turn = null // a turn that is being stopped for the notice is not resumed
+			stopChild(child, () => resolvePromise({ code: null, resultEvent: null, err: '', timeLimit }))
 		}, 1000)
 		run.then((r) => (clearInterval(timer), resolvePromise({ ...r, timeLimit })), reject)
 	})
@@ -1985,6 +2085,7 @@ async function main() {
 				await api('/box/report', { note: policy.banner }).catch(() => {})
 			}
 			const payload = JSON.parse(poll.task.payload)
+			agentLimit = agentLimitOf(poll.task)
 			const badEffort = effortRefusal(payload.effort)
 			if (badEffort) await refuse(badEffort)
 			missionModel = payload.model || null
@@ -2079,7 +2180,7 @@ async function main() {
 			}
 			saveState({ phase: 'finish' })
 			const saved = code === 0 ? '' : await saveUnpushedWork(payload)
-			const rem = code !== 0 && payload.repo ? pendingShutdownRemainingMs() : null
+			const rem = (code !== 0 || noticed) && payload.repo ? timeLeftMs() : null
 			await uploadArtifacts(proofFileName(payload), rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS)
 			// Inference cost from the stream-json result event (total_cost_usd).
 			const inferenceCost = Number(resultEvent?.total_cost_usd) || 0
@@ -2089,7 +2190,7 @@ async function main() {
 			// exit_reason says *why* instead of a bare "harness exited 1" (fermi#47).
 			let failDetail = harnessFailureDetail(code, resultEvent, err, saved)
 			if (timeLimit && !failDetail.startsWith('harness api_error'))
-				failDetail = [`box time limit: harness stopped ${Math.round(LIMIT_LEAD_MS / 1000)}s before the scheduled power-off`, ...(saved ? [saved] : [])].join(' | ')
+				failDetail = [`box time limit: harness stopped ${Math.round(LIMIT_LEAD_MS / 1000)}s before the ${timeLimit}`, ...(saved ? [saved] : [])].join(' | ')
 			const completion = await api('/box/complete', {
 				task_id: poll.task.id,
 				status,

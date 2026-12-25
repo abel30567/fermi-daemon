@@ -133,7 +133,7 @@ squashed into one. A clone with nothing unpushed adds no artifact.
   count as clones of their own, with their own patch. New files in a stash
   (`git stash -u`) are part of its patch.
 - Time: at most 20 s to build the patches and 15 s to upload them, one attempt per
-  patch, less when a power-off is scheduled (half of `LIMIT_LEAD_MS` stays for
+  patch, less when the time limit is near (half of `LIMIT_LEAD_MS` stays for
   `/box/complete`). What does not fit is named in the result; the task completes
   either way. A run whose harness succeeded has none of these bounds.
 - Left out: files git ignores, credential files by name (`.env`, `.npmrc`,
@@ -148,12 +148,24 @@ squashed into one. A clone with nothing unpushed adds no artifact.
 - Size: patches keep to the 10 MB upload cap, commits first. Files over 10 MB are
   left out whatever the size of their diff, then the largest until the patch fits;
   the result counts them.
-- Time limit: at the scheduled `shutdown -h` systemd ends the runner with
-  SIGTERM, which used to lose everything not pushed. The runner now stops the
-  harness of a `repo` task `LIMIT_LEAD_MS` (default 90 s) before it, saves the
-  work and completes the task as `box time limit: ...`. The schedule itself is
-  not touched. A box stopped from outside without that schedule still loses its
-  unpushed work.
+- Time limit: the runner stops the harness of a `repo` task `LIMIT_LEAD_MS`
+  (default 90 s) before the agent's time limit or a scheduled `shutdown -h`,
+  whichever is first, saves the work and completes the task as
+  `box time limit: ...`. No limit is moved. A box stopped from outside before
+  that still loses its unpushed work.
+
+Time limit notice (issue #151): the agent's limit is the task's `created_at` (in
+the `/box/poll` reply) plus `TTL_SECONDS` (in `box.env`). The gateway's clean-up
+job ends the box at its first run after that, before the scheduled power-off.
+`LIMIT_NOTICE_MS` (default 8 min, at most a quarter of `TTL_SECONDS`) before the
+stop above, the runner tells the agent once to push, write its result file and
+finish. `claude -p` (also on the codex and grok routes) takes no message during a
+turn, so its turn is stopped and the same session resumed with the notice.
+Antigravity gets `session/cancel` and then the notice as a new prompt in the same
+session; if it ignores the cancel, only the stop is left. A harness started later
+than that has the notice in its prompt. Without `created_at` or `TTL_SECONDS`
+there is no notice, and only the scheduled power-off counts. A task without a
+`repo` gets the notice but is not stopped.
 
 Bake into the AMI:
 - Node 20+, git, the Claude Code CLI (plus `claude login` state or an
