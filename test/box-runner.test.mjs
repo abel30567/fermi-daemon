@@ -2096,3 +2096,156 @@ describe('ISSUE-157: the proof file and the runner\'s own files are uploaded fir
     assert.deepEqual(leftOut(r), ['artifacts: 1 file(s) left out, over the limit of 50'])
   })
 })
+
+describe('ISSUE-163: the final report outlasts a gateway that is away', () => {
+  const NO_LIMIT = { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' }
+  const env = { ...NO_LIMIT, REPORT_PAUSE_MS: '20' }
+  const RESULT = { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'artifact', name: 'result.md' }) }
+  const withResult = (work) => {
+    mkdirSync(join(work, 'artifacts'))
+    for (const name of ['a.txt', 'result.md']) writeFileSync(join(work, 'artifacts', name), 'the proof\n')
+  }
+  const answer = (status, body) => (res) => {
+    res.statusCode = status
+    res.end(typeof body === 'string' ? body : JSON.stringify(body))
+    return true
+  }
+  const AWAY = answer(503, { ok: false, error: 'unavailable' })
+  // The calls to `path` get these answers in turn, the last one again and again; null: accepted.
+  const script = (path, ...answers) => (url, res) => {
+    if (url !== path) return false
+    return (answers.length > 1 ? answers.shift() : answers[0])?.(res) ?? false
+  }
+  const five = (a) => [a, a, a, a, a] // more than the three attempts there used to be
+  // Runs one box and records when each call came: `at(path)` in epoch ms.
+  const run = async (o) => {
+    const times = []
+    const r = await runBox({ env, ...o, onCall: (c) => times.push([c.path, Date.now()]) })
+    assert.equal(r.code, 0, r.out)
+    return { ...r, ended: Date.now(), at: (path) => times.filter((t) => t[0] === path).map((t) => t[1]) }
+  }
+  const sent = (r) => r.calls.filter((c) => c.path === '/box/artifact').map((c) => c.artifact)
+
+  for (const [what, away, extra] of [
+    ['answers 5xx', AWAY],
+    ['answers 5xx in plain text', answer(502, 'bad gateway')],
+    ['answers 200 with a page', answer(200, '<html>one moment</html>')],
+    ['answers 200 with nothing', answer(200, '')],
+    ['closes the connection', (res) => (res.destroy(), true)],
+    ['does not answer', () => true, { API_TIMEOUT_MS: '200' }],
+  ])
+    test(`a gateway that ${what}: the same report is sent again until it is accepted`, async () => {
+      const r = await run({ env: { ...env, ...extra }, gateway: script('/box/complete', ...five(away), null) })
+      assert.equal(r.completes.length, 6, r.out)
+      for (const c of r.completes) assert.deepEqual(c, { task_id: 't1', status: 'done', result: 'shipped the fix', inference_cost_usd: 0.4321 })
+      assert.match(r.out, /complete: http 200\n/)
+    })
+
+  test('the pauses grow, and heartbeats go on during them', async () => {
+    const r = await run({ env: { ...env, REPORT_PAUSE_MS: '50', HEARTBEAT_MS: '50' }, gateway: script('/box/complete', ...five(AWAY), null) })
+    const at = r.at('/box/complete')
+    assert.equal(at.length, 6, r.out)
+    at.slice(1).forEach((t, i) => assert.ok(t - at[i] >= 50 * 2 ** i - 5, `pause ${i + 1}: ${t - at[i]}ms`))
+    const beats = r.at('/box/heartbeat').filter((t) => t > at[4] && t < at[5])
+    assert.ok(beats.length >= 3, `${beats.length} heartbeats in the last pause`)
+  })
+
+  test('a gateway that stays away: given up after REPORT_RETRY_MS, only then the box ends', async () => {
+    const r = await run({ env: { ...env, REPORT_RETRY_MS: '5000' }, gateway: script('/box/complete', AWAY) })
+    const at = r.at('/box/complete')
+    assert.ok(at.length > 5, r.out)
+    assert.ok(at.at(-1) - at[0] > 4500 && at.at(-1) - at[0] <= 5000, `${at.at(-1) - at[0]}ms`)
+    assert.ok(r.ended >= at.at(-1))
+    assert.match(r.out, /complete failed: http 503; out of time/)
+  })
+
+  for (const what of ["agent's time limit", 'scheduled power-off'])
+    test(`never sent again past the ${what}`, async () => {
+      const limit = Date.now() + 7000
+      const scheduled = join(mkdtempSync(join(tmpdir(), 'i163-')), 'scheduled')
+      writeFileSync(scheduled, `USEC=${limit * 1000}\nMODE=poweroff\n`)
+      const agent = what.startsWith('agent')
+      const r = await run({
+        ...(agent && { created_at: limit - 100_000 }),
+        env: { ...env, ...(agent ? { TTL_SECONDS: '100' } : { SYSTEMD_SHUTDOWN_FILE: scheduled }) },
+        gateway: script('/box/complete', AWAY),
+      })
+      const at = r.at('/box/complete')
+      assert.ok(at.length > 5, r.out)
+      assert.ok(at.at(-1) < limit && at.at(-1) > limit - 1000, `last attempt ${limit - at.at(-1)}ms before the limit`)
+      assert.ok(r.ended < limit + 500)
+    })
+
+  test('the proof file is uploaded again before `done`, then the other files', async () => {
+    const r = await run({ payload: RESULT, setup: withResult, gateway: script('/box/artifact', ...five(AWAY), null) })
+    assert.deepEqual(sent(r), [...Array(6).fill('result.md'), 'a.txt'], r.out)
+    assert.equal(r.calls.filter((c) => c.artifact === 'result.md').at(-1).body, 'the proof\n')
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'])
+  })
+
+  test('one outage has one deadline: proof file and report together', async () => {
+    const r = await run({ payload: RESULT, setup: withResult, env: { ...env, REPORT_RETRY_MS: '2000' }, gateway: (url, res) => ['/box/artifact', '/box/complete'].includes(url) && AWAY(res) })
+    assert.ok(sent(r).length > 3 && sent(r).every((n) => n === 'result.md'), r.out)
+    assert.equal(r.completes.length, 1)
+    assert.ok(r.at('/box/complete')[0] - r.at('/box/artifact')[0] < 2500)
+  })
+
+  test('the proof file leaves the report its time before the limit', async () => {
+    const limit = Date.now() + 9000
+    const r = await run({ payload: RESULT, setup: withResult, created_at: limit - 100_000, env: { ...env, TTL_SECONDS: '100', LIMIT_LEAD_MS: '6000' }, gateway: script('/box/artifact', AWAY) })
+    assert.ok(sent(r).length > 3, r.out)
+    assert.ok(r.at('/box/artifact').at(-1) < limit - 3000)
+    assert.equal(r.completes.length, 1)
+  })
+
+  test('a file the gateway refuses is not sent again, nor the proof file of a failed run', async () => {
+    const refused = await run({ payload: RESULT, setup: withResult, gateway: script('/box/artifact', AWAY, answer(413, { ok: false, error: 'artifact_too_large_or_empty' }), null) })
+    assert.deepEqual(sent(refused), ['result.md', 'result.md', 'a.txt'], refused.out)
+    const failed = await run({ mode: 'crash', payload: RESULT, setup: withResult, gateway: script('/box/artifact', AWAY) })
+    assert.deepEqual(sent(failed), ['result.md', 'harness-stderr.txt', 'harness-result.json', 'a.txt'], failed.out)
+  })
+
+  for (const [status, body] of [[401, 'Unauthorized'], [409, { ok: false, error: 'not_found_or_not_claimed' }]])
+    test(`a ${status} ends the retries`, async () => {
+      const r = await run({ gateway: script('/box/complete', ...five(AWAY), answer(status, body)) })
+      assert.equal(r.completes.length, 6, r.out)
+      assert.match(r.out, new RegExp(`complete: http ${status}`))
+    })
+
+  test('422 proof_unverified: one failed report, which outlasts an outage too', async () => {
+    const refusal = answer(422, { ok: false, error: 'proof_unverified', detail: 'target down' })
+    const r = await run({ gateway: script('/box/complete', refusal, ...five(AWAY), null) })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done', ...Array(6).fill('failed')], r.out)
+    assert.equal(r.completes.at(-1).result, 'proof_unverified: target down')
+  })
+
+  // Like completeTask in the real gateway: only a claimed task is updated, else 409.
+  test('a report that arrived although its answer was lost: the second one changes nothing and ends the run', async () => {
+    const stored = []
+    let n = 0
+    const gateway = (url, res, polls, call) => {
+      if (url !== '/box/complete') return false
+      if (n++ === 0) return stored.push(call.body), res.destroy(), true
+      return n <= 5 ? AWAY(res) : answer(409, { ok: false, error: 'not_found_or_not_claimed' })(res)
+    }
+    const r = await run({ gateway })
+    assert.equal(r.completes.length, 6, r.out)
+    assert.deepEqual(stored.map((c) => c.status), ['done'])
+    assert.match(r.out, /complete: http 409 not_found_or_not_claimed\n/)
+  })
+
+  test('an early `failed` report is sent again too', async () => {
+    const payload = { prompt: 'do it', proof_contract: 'free text', repo: 'o/r', branch: '-x' }
+    const r = await run({ payload, gateway: script('/box/complete', ...five(AWAY), null) })
+    assert.equal(r.completes.length, 6, r.out)
+    assert.match(r.completes[5].result, /^invalid branch/)
+  })
+
+  test('a first report that is accepted: one call and no pause', async () => {
+    const r = await run({ payload: RESULT, setup: withResult, env: { ...env, REPORT_PAUSE_MS: '20000' } })
+    assert.deepEqual(sent(r), ['result.md', 'a.txt'])
+    assert.equal(r.completes.length, 1)
+    assert.ok(r.ended - r.at('/box/artifact')[0] < 5000, r.out)
+    assert.doesNotMatch(r.out, /again in/)
+  })
+})

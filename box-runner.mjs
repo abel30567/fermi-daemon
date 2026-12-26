@@ -1336,14 +1336,66 @@ function extractResult(resultEvent) {
 	return (line ? line[1] : String(text)).slice(0, 2000)
 }
 
+// ---- The final report outlasts a gateway that is away (#163) --------------------
+// The run's result, and the proof file a `done` needs, are sent until the gateway gives a
+// definite answer: for REPORT_RETRY_MS, never past the time limit (timeLeftMs). Heartbeats
+// go on meanwhile. Sending a report twice is safe: a task that is already completed keeps
+// its result, and the gateway answers 409 `not_found_or_not_claimed`, a definite answer.
+const REPORT_RETRY_MS = Number(cfg.REPORT_RETRY_MS ?? 5 * 60_000)
+const REPORT_PAUSE_MS = Number(cfg.REPORT_PAUSE_MS ?? 1000) // the first pause; each one doubles
+const REPORT_MAX_PAUSE_MS = 30_000
+let retryUntil = null // one outage has one deadline, also if it spans the proof file and the report
+
+/** Repeat `send(signal)` until it gets a definite answer: JSON below 500, or the 400 and 401
+ *  the gateway sends as plain text. → that answer, null when the time is up. At least one
+ *  attempt is made; `reserveMs` before the time limit are left alone. */
+async function sendUntilAnswered(what, send, { attemptMs = API_TIMEOUT_MS, reserveMs = 0 } = {}) {
+	retryUntil ??= Date.now() + REPORT_RETRY_MS
+	const left = () => Math.min(retryUntil - Date.now(), (timeLeftMs() ?? Infinity) - reserveMs)
+	const lastMs = 2 * REPORT_PAUSE_MS // the last pause ends this long before the deadline
+	let minMs = REASON_TIMEOUT_MS // the first attempt gets this long even if the time is up
+	for (let pause = REPORT_PAUSE_MS; ; pause = Math.min(pause * 2, REPORT_MAX_PAUSE_MS)) {
+		let why
+		try {
+			const res = await send(AbortSignal.timeout(Math.floor(Math.max(minMs, Math.min(attemptMs, left())))))
+			const text = await res.text()
+			why = `http ${res.status}`
+			const plain = res.status === 400 || res.status === 401
+			const answer = plain ? { ok: false, error: why } : res.status < 500 ? JSON.parse(text) : null
+			if (answer !== null && typeof answer === 'object') {
+				log(`${what}: ${why}${answer.error ? ` ${answer.error}` : ''}`)
+				retryUntil = null
+				return answer
+			}
+		} catch (e) {
+			why = [why, String(e?.name ?? e), e?.cause?.code].filter(Boolean).join(' ')
+		}
+		const rem = left() - lastMs
+		if (rem <= 0) {
+			log(`${what} failed: ${why}; out of time`)
+			return null
+		}
+		const wait = Math.min(pause, rem)
+		log(`${what} failed: ${why}; again in ${Math.round(wait)}ms`)
+		await new Promise((r) => setTimeout(r, wait))
+		minMs = 1
+	}
+}
+
+/** Report the task's result. → the gateway's answer, null if none came. */
+function reportResult(body) {
+	const request = { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }
+	return sendUntilAnswered('complete', (signal) => fetch(`${FERMI_URL}/box/complete`, { ...request, signal }))
+}
+
 /** Upload one file of WORKDIR/artifacts/ (10MB cap), or `body` under its name. → true if
- *  the gateway took it. */
-async function uploadArtifact(name, until = Infinity, body = null) {
+ *  the gateway took it. `retry`: repeat it like the final report, → null if no answer came. */
+async function uploadArtifact(name, until = Infinity, body = null, retry = false) {
 	const path = join(WORKDIR, 'artifacts', name)
 	try {
 		const st = body ? { size: body.length } : statSync(path)
 		if ((!body && !st.isFile()) || st.size === 0 || st.size > UPLOAD_MAX_BYTES) return false
-		const res = await fetch(`${FERMI_URL}/box/artifact`, {
+		const request = {
 			method: 'POST',
 			headers: {
 				authorization: `Bearer ${TOKEN}`,
@@ -1351,6 +1403,13 @@ async function uploadArtifact(name, until = Infinity, body = null) {
 				'content-length': String(st.size),
 			},
 			body: body ?? readFileSync(path),
+		}
+		if (retry) {
+			const answer = await sendUntilAnswered(`artifact ${name}`, (signal) => fetch(`${FERMI_URL}/box/artifact`, { ...request, signal }), { attemptMs: 2 * API_TIMEOUT_MS, reserveMs: LIMIT_RESERVE_MS })
+			return answer && answer.ok === true
+		}
+		const res = await fetch(`${FERMI_URL}/box/artifact`, {
+			...request,
 			...(until !== Infinity && { signal: AbortSignal.timeout(Math.max(1, Math.floor(until - Date.now()))) }),
 		})
 		log(`artifact ${name}: ${res.status}`)
@@ -1377,8 +1436,9 @@ function proofFileName(payload) {
 }
 
 /** Ship what the agent left in WORKDIR/artifacts/ up to R2, at most MAX_UPLOADS files:
- *  `proofFile` first, then the runner's own files, then the rest by name (#157). */
-async function uploadArtifacts(proofFile, until = Infinity) {
+ *  `proofFile` first, then the runner's own files, then the rest by name (#157). A `done`
+ *  needs its proof file: with `retryProof` it is repeated while the gateway is away (#163). */
+async function uploadArtifacts(proofFile, until = Infinity, retryProof = false) {
 	const dir = join(WORKDIR, 'artifacts')
 	if (!existsSync(dir)) return
 	let names
@@ -1405,7 +1465,10 @@ async function uploadArtifacts(proofFile, until = Infinity) {
 			log('artifacts: out of time, the rest is not uploaded')
 			break
 		}
-		await uploadArtifact(name, until)
+		if ((await uploadArtifact(name, until, null, retryProof && name === proofFile)) === null) {
+			log('artifacts: the gateway is away, the rest is not uploaded')
+			break
+		}
 	}
 	await noted
 }
@@ -2119,11 +2182,10 @@ async function main() {
 
 		if (poll.task) {
 			idlePolls = 0
+			agentLimit = agentLimitOf(poll.task)
 			const refuse = async (why) => {
 				log(`task ${poll.task.id} refused: ${why}`)
-				await api('/box/complete', { task_id: poll.task.id, status: 'failed', result: `refused: ${why}`.slice(0, 500), inference_cost_usd: 0 }).catch((e) =>
-					log('complete failed:', String(e)),
-				)
+				await reportResult({ task_id: poll.task.id, status: 'failed', result: `refused: ${why}`.slice(0, 500), inference_cost_usd: 0 })
 				powerOff()
 			}
 			if (verified?.id !== poll.task.id || verified.payload !== poll.task.payload) {
@@ -2145,7 +2207,6 @@ async function main() {
 				await api('/box/report', { note: policy.banner }).catch(() => {})
 			}
 			const payload = JSON.parse(poll.task.payload)
-			agentLimit = agentLimitOf(poll.task)
 			const badEffort = effortRefusal(payload.effort)
 			if (badEffort) await refuse(badEffort)
 			missionModel = payload.model || null
@@ -2164,23 +2225,23 @@ async function main() {
 					log(why)
 					await api('/box/report', { note: why }).catch(() => {})
 					const work = await saveUnpushedWork(payload)
-					await api('/box/complete', {
+					await reportResult({
 						task_id: poll.task.id,
 						status: 'failed',
 						result: work ? `${why} | ${work}` : why,
 						inference_cost_usd: 0,
-					}, 2).catch((e) => log('complete failed:', String(e)))
+					})
 					powerOff()
 				}
 			}
 			if (payload.branch != null && !validRef(payload.branch)) {
 				log(`task ${poll.task.id} rejected: invalid branch`)
-				await api('/box/complete', {
+				await reportResult({
 					task_id: poll.task.id,
 					status: 'failed',
 					result: `invalid branch ${JSON.stringify(String(payload.branch)).slice(0, 200)}: must match ^[A-Za-z0-9._/-]+$, no leading '-', no '..'`,
 					inference_cost_usd: 0,
-				}).catch((e) => log('complete failed:', String(e)))
+				})
 				powerOff()
 			}
 			await api('/box/report', { note: `${resumed ? 'resumed' : 'claimed'} ${poll.task.id}; leasing ${(payload.sessions ?? []).length} session(s)` }).catch(() => {})
@@ -2243,7 +2304,7 @@ async function main() {
 			saveState({ phase: 'finish' })
 			const saved = code === 0 && !unfinished ? '' : await saveUnpushedWork(payload)
 			const rem = (code !== 0 || noticed) && payload.repo ? timeLeftMs() : null
-			await uploadArtifacts(proofFileName(payload), rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS)
+			await uploadArtifacts(proofFileName(payload), rem === null ? Infinity : Date.now() + rem - LIMIT_RESERVE_MS, code === 0)
 			// Inference cost from the stream-json result event (total_cost_usd).
 			const inferenceCost = Number(resultEvent?.total_cost_usd) || 0
 			const status = code === 0 ? 'done' : 'failed'
@@ -2255,24 +2316,24 @@ async function main() {
 				failDetail = [`box time limit: harness stopped ${Math.round(LIMIT_LEAD_MS / 1000)}s before the ${timeLimit}`, ...(saved ? [saved] : [])].join(' | ')
 			let doneText = extractResult(resultEvent)
 			if (doneText && saved) doneText = `${doneText.slice(0, Math.max(100, 497 - saved.length))} | ${saved}`
-			const completion = await api('/box/complete', {
+			const completion = await reportResult({
 				task_id: poll.task.id,
 				status,
 				result: code === 0 ? doneText || failDetail : failDetail,
 				inference_cost_usd: inferenceCost,
-			}, 2).catch((e) => (log('complete failed:', String(e)), null))
+			})
 			if (completion?.error === 'proof_unverified') {
 				// The worker's mechanical check refused our `done` (e.g. an http
 				// contract target is down). We already had our corrective rerun —
 				// fail honestly rather than looping until TTL.
 				log(`server refused done: ${completion.detail ?? 'proof_unverified'}`)
 				const work = await saveUnpushedWork(payload)
-				await api('/box/complete', {
+				await reportResult({
 					task_id: poll.task.id,
 					status: 'failed',
 					result: `proof_unverified: ${completion.detail ?? ''}`.slice(0, work ? Math.max(100, 497 - work.length) : 500) + (work && ` | ${work}`),
 					inference_cost_usd: 0,
-				}).catch((e) => log('failed-complete failed:', String(e)))
+				})
 			}
 			await writebackInferenceAuth()
 			log(`task ${poll.task.id} ${status}`)
