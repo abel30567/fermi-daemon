@@ -176,6 +176,17 @@ if work followed and failed or was stopped, the run is failed. `./artifacts` is
 uploaded as it is on disk. If the notice turn did not end normally, the unpushed work
 of a `repo` task is saved as above, whatever the status, and the result names it.
 
+Final report (issue #163): while the gateway does not answer, answers 5xx, or answers
+with something that is not JSON, the runner sends `/box/complete` again, with pauses
+that grow from 1 s to 30 s, for `REPORT_RETRY_MS` (default 5 min) but never past the
+time limit or a scheduled power-off. Heartbeats go on meanwhile; the box powers off
+after that. Before a `done`, the proof file of an `artifact` contract is uploaded again
+in the same way, within the same 5 minutes if it is one outage, and half of
+`LIMIT_LEAD_MS` stays for the report. If it gets no answer, the other files are not
+tried. Any other answer is final. A report that arrived although its answer was lost
+does no harm: the gateway updates only a claimed task, so the second one gets
+`409 not_found_or_not_claimed`, the first result stays, and the runner powers off.
+
 Bake into the AMI:
 - Node 20+, git, the Claude Code CLI (plus `claude login` state or an
   inference-proxy route via `CPA_URL`/`CPA_TOKEN` in the environment)
