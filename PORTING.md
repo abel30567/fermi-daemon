@@ -216,9 +216,9 @@ refuses, or runs the repository's own. The runner's own git calls use the real g
 folder cannot be written, the run goes on without the guard and a `push guard off: ...` note
 says why. It is against accidents, not against intent. Not covered:
 
-- a push started by git itself: from a hook of another command (a `pre-commit` that runs a
-  test suite), a `!` alias or `--recurse-submodules=on-demand` (git puts its own folder first
-  on `PATH`); a push from the repository's own `pre-push` is covered
+- a push started by git itself, which puts its own folder first on `PATH`: from a hook of
+  another command (a `pre-commit` that runs a test suite), `rebase --exec`, a `!` alias or
+  `--recurse-submodules=on-demand`; a push from the repository's own `pre-push` is covered
 - an alias for `push` (`alias.p=push`), an absolute path to git, a cleared `PATH`
 - `--no-verify` and `-c core.hooksPath=...`
 
