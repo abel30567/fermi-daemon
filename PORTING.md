@@ -212,8 +212,9 @@ against accidents, not against intent (`--no-verify` gets past it). At start the
 a hook for every git event to `~/.fermi-git-hooks` and sets `core.hooksPath` to it, in the
 agent's environment (`GIT_CONFIG_COUNT`, which beats a repository's own setting) and in the
 global git config. Each hook then runs the repository's own one. If the folder cannot be
-written, the run goes on without the guard and a `push guard off: ...` note says why. A tool
-that installs hooks where `core.hooksPath` points sees this folder, not the repository's.
+written, the run goes on without the guard and a `push guard off: ...` note says why. Known
+limit: a tool that installs hooks where `core.hooksPath` points (lefthook) writes into this
+folder, and its `pre-push` then replaces the guard.
 
 Shutdown is triple-redundant: the runner powers off after its task (or after
 10 idle minutes), user-data schedules a TTL `shutdown -h`, and the worker-side
