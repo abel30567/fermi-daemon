@@ -6,8 +6,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import http from 'node:http'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { ROOT, assertFakeHarness } from './run-worker.mjs'
 import { classifyResult } from '../lib/turn-outcome.mjs'
 import { sandboxBackend } from '../harness/sandbox.mjs'
@@ -683,7 +684,7 @@ describe('DMN-71: launch effort on the claude route, refusals and the poll contr
       await refused('low', `refused: effort is not supported on route ${ROUTE}`, { ROUTE, CPA_DIR: join(tmpdir(), 'dmn71-cpa'), CPA_BIN: '/usr/bin/true' })
   })
 
-  test('every poll declares supports: ["effort"]', async () => {
+  test('every poll declares supports: ["effort", "harness:grok-build"]', async () => {
     // No task on the first polls: `control` stops the runner on the third.
     const polls = []
     const server = http.createServer((req, res) => {
@@ -703,7 +704,7 @@ describe('DMN-71: launch effort on the claude route, refusals and the poll contr
     const code = await new Promise((r) => child.on('exit', r))
     server.close()
     assert.equal(code, 0)
-    assert.deepEqual(polls, Array(3).fill({ lease_minutes: 60, supports: ['effort'] }))
+    assert.deepEqual(polls, Array(3).fill({ lease_minutes: 60, supports: ['effort', 'harness:grok-build'] }))
   })
 })
 
@@ -2844,5 +2845,398 @@ describe('ISSUE-163: the final report outlasts a gateway that is away', () => {
     assert.equal(r.completes.length, 1)
     assert.ok(r.ended - r.at('/box/artifact')[0] < 5000, r.out)
     assert.doesNotMatch(r.out, /again in/)
+  })
+})
+
+describe('#166: the Grok Build CLI on the grok route', { concurrency: 4 }, () => {
+  const FAKE_GROK = join(ROOT, 'test/fixtures/fake-grok-acp.mjs')
+  const jwt = (o) => ['e30', Buffer.from(JSON.stringify(o)).toString('base64url'), 'signature'].join('.')
+  const REFRESH = 'fake-xai-refresh-token'
+  const login = (o = {}) => ({ type: 'xai', access_token: 'fake-xai-access-token', refresh_token: REFRESH, expired: new Date(Date.now() + 3600_000).toISOString(), email: 'owner@example.com', ...o })
+  const script = (file, code) => (writeFileSync(file, code), chmodSync(file, 0o755), file)
+  const lines = (file) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [])
+
+  // The runner with the pin of a small fake CLI: version, source, size and hash are constants.
+  const pinned = (dir, pin) => {
+    let src = readFileSync(join(ROOT, 'box-runner.mjs'), 'utf8').replaceAll("from './lib/", `from '${pathToFileURL(ROOT)}/lib/`)
+    for (const [k, v] of Object.entries(pin)) {
+      const line = new RegExp(`^\t${k}: .*,$`, 'm')
+      assert.match(src, line)
+      src = src.replace(line, () => `\t${k}: ${JSON.stringify(v)},`)
+    }
+    const file = join(dir, 'box-runner.mjs')
+    writeFileSync(file, src)
+    return file
+  }
+
+  /** One run. `serve(res, binary)` answers the download, `pin` overrides the pinned values. */
+  async function runGrok({ mode = 'success', payload = {}, env = {}, pin = {}, xai = login(), serve = (res, binary) => res.end(binary), installed, onNote, onUpdate, ...rest } = {}) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i166-')))
+    const home = join(dir, 'home')
+    mkdirSync(home)
+    const events = join(home, 'events.log')
+    const binary = `#!/bin/sh\nexec "${process.execPath}" "${FAKE_GROK}" "$@"\n`
+    const downloads = []
+    const server = http.createServer((req, res) => (downloads.push(req.url), serve(res, binary)))
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    // A proxy that takes a moment to end, as a real one does.
+    const proxy = script(join(dir, 'proxy'), `#!${process.execPath}
+const log = (event) => require('node:fs').appendFileSync(${JSON.stringify(events)}, JSON.stringify({ event }) + '\\n')
+log('proxy up')
+if (process.env.PROXY_RENEWS) require('node:fs').writeFileSync(process.env.CPA_DIR + '/xai.json', process.env.PROXY_RENEWS)
+process.on('SIGTERM', () => setTimeout(() => {
+  if (process.env.PROXY_RENEWS_LAST) require('node:fs').writeFileSync(process.env.CPA_DIR + '/xai.json', process.env.PROXY_RENEWS_LAST)
+  log('proxy end')
+  process.exit()
+}, 300))
+// A refused task leaves it to the shutdown of the box: here it ends with its runner.
+const runner = process.ppid
+setInterval(() => process.ppid === runner || process.exit(), 100)
+`)
+    const grokDir = join(dir, 'grok-build')
+    if (installed !== undefined) (mkdirSync(grokDir), script(join(grokDir, 'grok-1.0.116'), installed))
+    const runner = pinned(dir, { cpu: `${process.platform}-${process.arch}`, url: `http://127.0.0.1:${server.address().port}/grok`, bytes: binary.length, sha256: createHash('sha256').update(binary).digest('hex'), ...pin })
+    const r = await runBox({
+      home,
+      runner,
+      payload: { prompt: 'do it', proof_contract: 'free text', harness: 'grok-build', ...payload },
+      env: { ROUTE: 'grok', CPA_DIR: join(dir, 'cpa'), CPA_BIN: proxy, GROK_BUILD_DIR: grokDir, FAKE_GROK: mode, XAI_API_KEY: 'fake-pay-per-token-key', GROK_COMPAT_CLAUDE_HOOKS: 'true', ANTHROPIC_API_KEY: 'leak', ...env },
+      gateway: (url, res) => (url === '/box/inference-auth/update' && onUpdate?.(res)) || url === '/box/inference-auth' && (res.end(JSON.stringify({ ok: true, secrets: { CPA_API_KEY: 'cpa', ...(xai && { CPA_AUTH_XAI: JSON.stringify(xai) }) }, versions: { CPA_AUTH_XAI: 4 } })), true),
+      onCall: (call) => call.body.note?.startsWith('harness=') && onNote?.(dir),
+      ...rest,
+    })
+    server.close()
+    server.closeAllConnections()
+    return { ...r, dir, grokDir, downloads, events: lines(events).map((e) => e.event), runs: lines(join(home, 'grok.log')), rpc: lines(join(home, 'grok-calls.log')) }
+  }
+  const harnessNotes = (r) => r.notes.filter((n) => n.startsWith('harness='))
+  const assertFailed = (r, result) => {
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.completes.length, 1, r.out)
+    assert.equal(r.completes[0].status, 'failed', r.out)
+    assert.match(r.completes[0].result, result)
+    assert.equal(r.spawns.length, 0, 'Claude Code does not run instead')
+  }
+  const prompts = (r) => r.rpc.filter((c) => c.method === 'session/prompt')
+  // Nothing of the login but the reason of a failure is in the logs, notes and results.
+  const assertNoSecret = (r) => {
+    const seen = r.out + JSON.stringify(r.calls)
+    for (const s of ['fake-xai-access-token', REFRESH, 'owner@example.com', 'team-of-the-account']) assert.equal(seen.includes(s), false, s)
+  }
+
+  test('a full run: argv, handshake, MCP bearer header, result and one harness note', async () => {
+    const r = await runGrok({ payload: { effort: 'high' } })
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'grok build ok', inference_cost_usd: 0 }], r.out)
+    assert.equal(r.spawns.length, 0)
+    assert.equal(r.runs.length, 1)
+    assert.deepEqual(r.runs[0].argv, ['agent', '-m', 'grok-4.7', '--reasoning-effort', 'high', '--always-approve', 'stdio'])
+    assert.equal(r.runs[0].cwd, r.work)
+    assert.deepEqual(r.rpc.map((c) => c.method), ['initialize', 'authenticate', 'session/new', 'session/prompt'])
+    assert.deepEqual(r.rpc[1].params, { methodId: 'grok.com' })
+    const { cwd, mcpServers } = r.rpc[2].params
+    assert.equal(cwd, r.work)
+    assert.equal(mcpServers.length, 1)
+    assert.match(mcpServers[0].url, /\/box\/mcp$/)
+    assert.deepEqual({ ...mcpServers[0], url: '' }, { type: 'http', name: 'fermi', url: '', headers: [{ name: 'Authorization', value: 'Bearer box-token' }] })
+    assert.match(r.rpc[3].params.prompt[0].text, /^do it\n/)
+    assert.deepEqual(harnessNotes(r), ['harness=grok-build version=1.0.116 model=grok-4.7 effort=high'])
+    assertNoSecret(r)
+  })
+
+  test('the payload names the model; without an effort there is no flag, and the note has what the session reports', async () => {
+    const r = await runGrok({ payload: { model: 'grok-9' }, env: { GROK_MODEL: 'grok-4.6' } })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.deepEqual(r.runs[0].argv, ['agent', '-m', 'grok-9', '--always-approve', 'stdio'])
+    assert.deepEqual(harnessNotes(r), ['harness=grok-build version=1.0.116 model=grok-9 effort=medium'])
+  })
+
+  test('a private home with the config; no refresh token in it or from the helper; no API key or override in the environment', async () => {
+    const r = await runGrok({ env: { GROK_CLAUDE_HOOKS_ENABLED: 'true' } })
+    const { env, home, helper } = r.runs[0]
+    assert.equal(env.GROK_HOME, join(r.home, '.fermi-grok'))
+    assert.deepEqual(Object.keys(env).filter((k) => /^(XAI|GROK|ANTHROPIC|CLAUDE)_/.test(k)).sort(), ['GROK_AUTH_EARLY_INVALIDATION_SECS', 'GROK_HOME'])
+    assert.equal(home.mode, 0o700)
+    assert.deepEqual(home.files.map((f) => [f.name, f.mode]), [['auth-helper.mjs', 0o600], ['config.toml', 0o600]])
+    const config = home.files[1].text
+    const cells = 'skills = false\nrules = false\nagents = false\nmcps = false\nhooks = false\nsessions = false\n'
+    for (const part of ['[cli]\nauto_update = false\n', '[features]\ntelemetry = false\n', '[telemetry]\ntrace_upload = false\n', `[compat.claude]\n${cells}`, `[compat.cursor]\n${cells}`, '[folder_trust]\nenabled = false\n'])
+      assert.ok(config.includes(part), config)
+    assert.equal(helper.code, 0)
+    const { expires_in, ...rest } = JSON.parse(helper.stdout)
+    assert.deepEqual(rest, { access_token: 'fake-xai-access-token' })
+    assert.ok(expires_in > 3500 && expires_in <= 3600, String(expires_in))
+    assert.equal(JSON.stringify(r.runs).includes(REFRESH), false)
+  })
+
+  test('the helper takes the end of the access from the token if the login has none', async () => {
+    const access_token = jwt({ exp: Math.floor(Date.now() / 1000) + 600 })
+    const r = await runGrok({ xai: login({ expired: undefined, access_token }) })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    const got = JSON.parse(r.runs[0].helper.stdout)
+    assert.equal(got.access_token, access_token)
+    assert.ok(got.expires_in > 500 && got.expires_in <= 600, String(got.expires_in))
+  })
+
+  test('the proxy has ended before the CLI starts, and this harness writes no login back', async () => {
+    // The login file changes during the run: no heartbeat and no end of the task may push it.
+    const r = await runGrok({ mode: 'slow', env: { HEARTBEAT_MS: '100', PROGRESS_MS: '100', STUCK_MS: '1000' }, onNote: (dir) => writeFileSync(join(dir, 'cpa', 'xai.json'), '{}') })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.deepEqual(r.events, ['proxy up', 'proxy end', 'cli start'])
+    assert.equal(readFileSync(join(r.dir, 'cpa', 'xai.json'), 'utf8'), '{}')
+    assert.deepEqual(r.calls.filter((c) => c.path === '/box/inference-auth/update'), [])
+  })
+
+  test('a login the proxy itself renewed before it was stopped is pushed once, before the CLI starts', async () => {
+    const renewed = JSON.stringify(login({ access_token: 'fake-renewed-access-token' }))
+    const r = await runGrok({ env: { PROXY_RENEWS: renewed } })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    const paths = r.calls.map((c) => (c.body.note?.startsWith('harness=') ? 'cli' : c.path)).filter((p) => p === 'cli' || p === '/box/inference-auth/update')
+    assert.deepEqual(paths, ['/box/inference-auth/update', 'cli'])
+    assert.deepEqual(r.calls.find((c) => c.path === '/box/inference-auth/update').body, { secrets: { CPA_AUTH_XAI: renewed }, versions: { CPA_AUTH_XAI: 4 } })
+    assert.equal(JSON.parse(r.runs[0].helper.stdout).access_token, 'fake-renewed-access-token')
+  })
+
+  // Each entry answers one push; the ones after them succeed.
+  const pushes = async (answers, o) => {
+    const renewed = JSON.stringify(login({ access_token: 'fake-renewed-access-token', refresh_token: 'fake-renewed-refresh-token' }))
+    const r = await runGrok({ ...o, env: { PROXY_RENEWS_LAST: renewed, ...o?.env }, onUpdate: (res) => answers.length > 0 && (answers.shift()(res), true) })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    const sent = r.calls.filter((c) => c.path === '/box/inference-auth/update').map((c) => c.body)
+    for (const body of sent) assert.deepEqual(body, { secrets: { CPA_AUTH_XAI: renewed }, versions: { CPA_AUTH_XAI: 4 } })
+    for (const s of ['fake-renewed-access-token', 'fake-renewed-refresh-token']) assert.equal(r.out.includes(s), false, s)
+    return sent.length
+  }
+  const oops = (res) => ((res.statusCode = 500), res.end('oops'))
+  const oopsJson = (res) => ((res.statusCode = 500), res.end('{"error":"internal"}'))
+  // A run with heartbeats, in which the login file changes after the CLI has started.
+  const beating = { mode: 'slow', env: { HEARTBEAT_MS: '100', PROGRESS_MS: '100', STUCK_MS: '1500' }, onNote: (dir) => writeFileSync(join(dir, 'cpa', 'xai.json'), '{}') }
+
+  test('a failed push of the renewed login is retried on the heartbeat until it succeeds once, with that login only', async () => {
+    assert.equal(await pushes([oops, (res) => res.destroy(), oopsJson], beating), 4)
+  })
+
+  test('a failed push of the renewed login is retried at the end of the task', async () => {
+    assert.equal(await pushes([oops, oops, oopsJson]), 4)
+  })
+
+  test('a version conflict ends the retries: the secret has changed since', async () => {
+    assert.equal(await pushes([(res) => res.end('{"ok":false,"error":"version_conflict","current_version":5}')], beating), 1)
+  })
+
+  for (const [name, xai, why] of [
+    ['has ended', login({ expired: '2026-01-01T00:00:00Z' }), 'the xAI access of this box has ended'],
+    ['has no known end', login({ expired: undefined }), 'the xAI login of this box does not say when its access ends'],
+    ['is missing', null, 'this box has no readable xAI login'],
+  ])
+    test(`access that ${name} → api_error 401 with the cause, and the CLI does not start`, async () => {
+      const r = await runGrok({ xai })
+      assertFailed(r, new RegExp(`^harness api_error 401: xAI sign-in failed: ${why}$`))
+      assert.equal(r.runs.length, 0)
+      assertNoSecret(r)
+    })
+
+  for (const [mode, result, env] of [
+    ['browser', /^harness api_error 401: xAI sign-in failed: the CLI did not accept the access of this box/],
+    ['auth_error', /^harness api_error 401: xAI sign-in failed: the CLI answered with error -32000/],
+    ['auth_hang', /^harness api_error 401: xAI sign-in failed: no answer \| stderr: signed in as \[email\] with \[token\]$/, { GROK_SIGN_IN_MS: '300' }],
+  ])
+    test(`sign-in failure (${mode}) → api_error 401, no prompt, nothing of the account in the logs`, async () => {
+      const r = await runGrok({ mode, env })
+      assertFailed(r, result)
+      assert.equal(prompts(r).length, 0)
+      assertNoSecret(r)
+    })
+
+  for (const [mode, result] of [
+    ['401', /^harness api_error 401: Unauthorized \(401\)/],
+    ['402', /^harness api_error 402: API error \(status 402 Payment Required\)/],
+    ['429', /^harness api_error 429: Rate limited: API error \(status 429 Too Many Requests\)/],
+  ])
+    test(`${mode} on the prompt → the exit reason has the status`, async () => {
+      const r = await runGrok({ mode })
+      assertFailed(r, result)
+      assertNoSecret(r)
+    })
+
+  for (const [mode, stderr] of [
+    ['token_split', 'request failed: bearer [token] of [email]'],
+    ['token_cut', 'request failed: bearer [cut]'],
+  ])
+    test(`stderr with a secret in parts (${mode}) → none of it in the exit reason, the log and the artifact`, async () => {
+      const r = await runGrok({ mode })
+      assertFailed(r, /^harness api_error 500: boom/)
+      const artifact = r.calls.find((c) => c.artifact === 'harness-stderr.txt')
+      for (const text of [r.completes[0].result, r.out, String(artifact.body)]) {
+        assert.ok(text.includes(stderr), text)
+        assert.equal(/fake-xai-acc|ess-token|owner@|ple\.com/.test(text), false, text)
+      }
+      assertNoSecret(r)
+    })
+
+  test('a long unfinished stderr line does not hold up the runner', async () => {
+    const start = Date.now()
+    const r = await runGrok({ mode: 'token_blob' })
+    assertFailed(r, /^harness api_error 500: boom/)
+    assert.ok(Date.now() - start < 20_000, `took ${Date.now() - start} ms`) // over a minute with a quadratic pattern
+    const artifact = String(r.calls.find((c) => c.artifact === 'harness-stderr.txt').body)
+    assert.ok(artifact.endsWith('x [cut]'), artifact.slice(-80))
+  })
+
+  for (const [payload, env, reason] of [
+    [{ model: 'no-such-model' }, {}, 'model no-such-model not applied: the session reports model grok-4.7'],
+    [{}, { FAKE_GROK_MODEL: 'grok-4.6' }, 'model grok-4.7 not applied: the session reports model grok-4.6'],
+  ])
+    test(`${reason} → failed with that cause, no prompt, no note`, async () => {
+      const r = await runGrok({ mode: 'model_ignored', payload, env: { FAKE_GROK_MODEL: 'grok-4.7', ...env } })
+      assertFailed(r, new RegExp(`^harness unknown_error: ${reason}`))
+      assert.equal(prompts(r).length, 0)
+      assert.deepEqual(harnessNotes(r), [])
+    })
+
+  test('an effort the session does not confirm → failed with the cause, no prompt, no note', async () => {
+    const r = await runGrok({ mode: 'effort_ignored', payload: { effort: 'low' } })
+    assertFailed(r, /^harness unknown_error: effort low not applied: the session reports reasoning_effort medium/)
+    assert.equal(prompts(r).length, 0)
+    assert.deepEqual(harnessNotes(r), [])
+  })
+
+  test('the corrective rerun starts the CLI again, with one harness note', async () => {
+    const r = await runGrok({ payload: { proof_contract: JSON.stringify({ kind: 'test', cmd: 'false' }) } })
+    assert.equal(r.runs.length, 2, r.out)
+    assert.equal(harnessNotes(r).length, 1)
+    assert.equal(r.downloads.length, 1)
+  })
+
+  test('progress and stuck notes, as on antigravity', async () => {
+    const r = await runGrok({ mode: 'slow', env: { PROGRESS_MS: '100', STUCK_MS: '1500' } })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.ok(r.notes.includes('working: turns=1, last tool=run_terminal_command'), r.notes.join('\n'))
+    assert.equal(r.notes.filter((n) => n.startsWith('⚠️ possibly stuck')).length, 1, r.notes.join('\n'))
+  })
+
+  test('time limit notice: the turn is cancelled and the same session gets the notice once', async () => {
+    // 20 s of limit, a stop 2 s before it and the notice 8 s before that; the proxy start takes 3 s.
+    const r = await runGrok({ mode: 'until_notice', env: { TTL_SECONDS: '60', LIMIT_LEAD_MS: '2000', LIMIT_NOTICE_MS: '8000' }, created_at: Date.now() - 40_000 })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    assert.deepEqual(r.rpc.slice(3).map((c) => c.method), ['session/prompt', 'session/cancel', 'session/prompt'], r.out)
+    assert.match(prompts(r)[1].params.prompt[0].text, /TIME LIMIT NOTICE/)
+  })
+
+  test('a repo task is told to read the rules files of its clone', async () => {
+    const r = await runGrok({ payload: { repo: 'o/r', branch: 'main' } })
+    assert.match(prompts(r)[0].params.prompt[0].text, /After the clone, read the AGENTS\.md and CLAUDE\.md files at its root/)
+  })
+
+  describe('the binary', { concurrency: 4 }, () => {
+    test('downloaded once, executable only after the check; an installed one is checked and used', async () => {
+      const r = await runGrok()
+      assert.deepEqual(r.downloads, ['/grok'])
+      assert.deepEqual(readdirSync(r.grokDir), ['grok-1.0.116'])
+      const again = await runGrok({ installed: readFileSync(join(r.grokDir, 'grok-1.0.116'), 'utf8') })
+      assert.equal(again.completes[0].status, 'done', again.out)
+      assert.deepEqual(again.downloads, [])
+    })
+
+    test('an installed file with another checksum is replaced, never run', async () => {
+      const r = await runGrok({ installed: '#!/bin/sh\ntouch "$FAKE_DIR/other-ran"\n' })
+      assert.equal(r.completes[0].status, 'done', r.out)
+      assert.deepEqual(r.downloads, ['/grok'])
+      assert.equal(existsSync(join(r.home, 'other-ran')), false)
+    })
+
+    for (const [name, o, result] of [
+      ['wrong checksum', { serve: (res, binary) => res.end(binary.replace('exec', 'EXEC')) }, /^refused: harness grok-build: wrong checksum: the download has sha256 [0-9a-f]{64}, version 1\.0\.116 has [0-9a-f]{64}$/],
+      ['more bytes than the pinned size', { serve: (res, binary) => res.end(`${binary}#`) }, /^refused: harness grok-build: download failed: more than the expected \d+ bytes$/],
+      ['HTTP error', { serve: (res) => ((res.statusCode = 404), res.end('gone')) }, /^refused: harness grok-build: download failed: HTTP 404$/],
+      ['connection cut', { serve: (res) => (res.writeHead(200, { 'content-length': '100' }), res.write('#!/bin/sh'), setTimeout(() => res.destroy(), 50)) }, /^refused: harness grok-build: download failed: ./],
+      ['wrong CPU type', { pin: { cpu: 'linux-other' } }, /^refused: harness grok-build: no binary for \S+: version 1\.0\.116 is pinned for linux-other only$/],
+    ])
+      test(`${name} → failed with the cause, nothing installed`, async () => {
+        const r = await runGrok(o)
+        assertFailed(r, result)
+        assert.equal(r.runs.length, 0)
+        assert.deepEqual(existsSync(r.grokDir) ? readdirSync(r.grokDir) : [], [])
+      })
+
+    test('a binary that reports another version is not started as the agent', async () => {
+      const r = await runGrok({ env: { FAKE_GROK_VERSION: '1.0.117' } })
+      assertFailed(r, /^harness unknown_error: grok --version says 1\.0\.117, not 1\.0\.116/)
+      assert.equal(r.runs.length, 0)
+    })
+  })
+
+  test('the pin is version 1.0.116 with the size and hash of #166', () => {
+    const src = readFileSync(join(ROOT, 'box-runner.mjs'), 'utf8')
+    for (const s of ["version: '1.0.116'", "cpu: 'linux-x64'", "url: 'https://x.ai/cli/grok-1.0.116-linux-x86_64'", 'bytes: 217_900_104', "sha256: '96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0'"]) assert.ok(src.includes(s), s)
+  })
+
+  test('an unknown harness, and grok-build on another route, are refused with the reason', async () => {
+    const refused = async (harness, reason, env) => {
+      const r = await runBox({ payload: { prompt: 'do it', proof_contract: 'free text', harness, effort: 'high' }, env })
+      assert.deepEqual(r.completes, [{ task_id: 't1', status: 'failed', result: reason, inference_cost_usd: 0 }], r.out)
+      assert.equal(r.spawns.length, 0)
+    }
+    await refused('grok-buidl', 'refused: unknown harness "grok-buidl": must be one of claude-code, grok-build')
+    await refused(null, 'refused: unknown harness null: must be one of claude-code, grok-build')
+    const cpa = { CPA_DIR: join(tmpdir(), 'i166-cpa'), CPA_BIN: '/usr/bin/true' }
+    for (const ROUTE of ['claude', 'codex', 'antigravity']) await refused('grok-build', `refused: harness grok-build is not supported on route ${ROUTE}`, { ROUTE, ...cpa })
+    await refused('claude-code', 'refused: effort is not supported on route grok', { ROUTE: 'grok', ...cpa })
+  })
+
+  // Command and environment of each route as on origin/main @ 0ad7d16.
+  describe('without grok-build every route runs as before', { concurrency: 4 }, () => {
+    const claudeArgv = (work) => ['-p', '--dangerously-skip-permissions', '--output-format', 'stream-json', '--verbose', '--mcp-config', join(work, '.mcp.json'), '--strict-mcp-config']
+    const proxyEnv = (model) => ({
+      ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317',
+      ANTHROPIC_AUTH_TOKEN: 'cpa',
+      ...Object.fromEntries(['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'].map((k) => [k, model])),
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: '1',
+    })
+    const routes = {
+      claude: { argv: claudeArgv, env: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'tok' }) },
+      codex: { argv: claudeArgv, env: () => proxyEnv('gpt-5.6-sol') },
+      grok: { argv: claudeArgv, env: () => proxyEnv('grok-4.6') },
+      antigravity: {
+        argv: (work, home) => ['acp', '--gemini-dir', join(home, '.fermi-agy'), '--app-data-dir', 'antigravity-acp', '--dangerously-skip-permissions'],
+        env: (home) => ({ GEMINI_HOME: join(home, '.fermi-agy'), AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: '1', SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0' }),
+      },
+    }
+    for (const [ROUTE, want] of Object.entries(routes))
+      for (const harness of [undefined, 'claude-code'])
+        test(`${ROUTE}, harness ${harness ?? 'absent'}`, async () => {
+          const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i166-')))
+          // Records its argv and environment, then answers as its CLI does.
+          const bin = script(join(dir, 'claude'), `#!${process.execPath}
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+require('node:fs').writeFileSync(process.env.FAKE_DIR + '/seen.json', JSON.stringify({ argv: process.argv.slice(2), env: process.env }))
+if (process.argv[2] !== 'acp') out({ type: 'result', subtype: 'success', is_error: false, result: 'RESULT: same', total_cost_usd: 0.5 })
+else
+  require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+    const { id, method } = JSON.parse(l)
+    if (method === 'session/prompt') out({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'RESULT: same' } } } })
+    out({ jsonrpc: '2.0', id, result: { sessionId: 's1', stopReason: 'end_turn' } })
+  })
+`)
+          // Empty: box.env may set a model on a box that runs these tests.
+          const given = { ROUTE, CLAUDE_MODEL: '', CLAUDE_BIN: bin, AGY_BIN: bin, CPA_DIR: join(dir, 'cpa'), CPA_BIN: '/usr/bin/true', HEAP_LIMIT_MB: '1000', XAI_API_KEY: 'kept', SSL_CERT_FILE: '/none' }
+          const r = await runBox({ env: given, payload: { prompt: 'do it', proof_contract: 'free text', ...(harness && { harness }) } })
+          assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'same', inference_cost_usd: ROUTE === 'antigravity' ? 0 : 0.5 }], r.out)
+          const seen = JSON.parse(readFileSync(join(r.home, 'seen.json'), 'utf8'))
+          assert.deepEqual(seen.argv, want.argv(r.work, r.home))
+          assert.equal(seen.env.XAI_API_KEY, 'kept')
+          const inherited = ['PATH', 'HOME', 'FERMI_URL', 'FERMI_BOX_TOKEN', 'WORKDIR', 'FAKE_DIR', 'FAKE_ONCE', 'FAKE_STALL_FILE', 'POLL_MS', ...Object.keys(given)]
+          const system = ['TMPDIR', 'PWD', '__CF_USER_TEXT_ENCODING'] // of the sandbox and the OS
+          const added = Object.fromEntries(Object.entries(seen.env).filter(([k]) => ![...inherited, ...system].includes(k)))
+          assert.deepEqual(added, {
+            NODE_OPTIONS: '--max-old-space-size=1000',
+            IS_SANDBOX: '1',
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+            DISABLE_TELEMETRY: '1',
+            DISABLE_AUTOUPDATER: '1',
+            DISABLE_ERROR_REPORTING: '1',
+            ...want.env(r.home),
+          })
+          assert.equal(r.notes.some((n) => n.startsWith('harness=')), false)
+        })
   })
 })

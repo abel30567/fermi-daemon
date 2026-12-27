@@ -7,12 +7,15 @@
 // user-data) or the process environment. Required: FERMI_URL, FERMI_BOX_TOKEN.
 // Optional: ROUTE (claude|codex|grok|antigravity), CPA_URL + CPA_TOKEN for proxy routes,
 // CODEX_MODEL / GROK_MODEL / ANTIGRAVITY_MODEL overrides, AGY_BIN, WORKDIR, RUNNER_SELF_SHUTDOWN=1,
+// GROK_BUILD_DIR (where the Grok Build CLI is installed), GROK_SIGN_IN_MS,
 // FERMI_ENVELOPE_* (task signatures, lib/task-envelope.mjs) and
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, chmodSync, createReadStream, createWriteStream, openSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
 
@@ -372,7 +375,7 @@ const AGY_BIN = cfg.AGY_BIN ?? cfg.AGY_ACP_BIN ?? '/opt/fermi/antigravity/antigr
 const agyHome = () => join(cfg.HOME ?? process.env.HOME ?? '/root', '.fermi-agy')
 const agyTokenPath = () => join(agyHome(), 'antigravity-acp', 'antigravity-oauth-token')
 const agyLegacyTokenPath = () => join(agyHome(), 'antigravity-acp', 'acp_token.json')
-const inference = { claudeToken: null, cpaKey: null, cpaProc: null, seeded: {}, versions: {}, githubToken: null }
+const inference = { claudeToken: null, cpaKey: null, cpaProc: null, renewed: null, seeded: {}, versions: {}, githubToken: null }
 
 async function bootstrapInference() {
 	const res = await startupCall('/box/inference-auth')
@@ -441,9 +444,19 @@ async function bootstrapInference() {
 	await new Promise((r) => setTimeout(r, 3000))
 }
 
+/** The logins in the proxy's directory, by secret name. */
+function readProxyLogins() {
+	const logins = {}
+	for (const [secretName, file] of Object.entries(CPA_AUTH_FILES)) {
+		const path = join(CPA_DIR, file)
+		if (existsSync(path)) logins[secretName] = readFileSync(path, 'utf8')
+	}
+	return logins
+}
+
 /** Push rotated OAuth bundles back to Fermi secrets (CAS-versioned) so the next
  *  box gets fresh credentials. Applies to CLIProxyAPI routes and antigravity. */
-async function writebackInferenceAuth() {
+async function writebackInferenceAuth(retries = 0) {
 	if (ROUTE === 'claude') return
 	const secrets = {}
 	if (ROUTE === 'antigravity') {
@@ -453,10 +466,7 @@ async function writebackInferenceAuth() {
 			if (current !== inference.seeded.AGY_ACP_TOKEN) secrets.AGY_ACP_TOKEN = current
 		}
 	} else {
-		for (const [secretName, file] of Object.entries(CPA_AUTH_FILES)) {
-			const path = join(CPA_DIR, file)
-			if (!existsSync(path)) continue
-			const current = readFileSync(path, 'utf8')
+		for (const [secretName, current] of Object.entries(inference.renewed ?? readProxyLogins())) {
 			if (current !== inference.seeded[secretName]) secrets[secretName] = current
 		}
 	}
@@ -464,19 +474,40 @@ async function writebackInferenceAuth() {
 		const version = inference.versions[name]
 		const body = { secrets: { [name]: value }, ...(Number.isSafeInteger(version) ? { versions: { [name]: version } } : {}) }
 		try {
-			const res = await api('/box/inference-auth/update', body)
+			const res = await api('/box/inference-auth/update', body, retries)
 			if (res?.ok) {
 				inference.seeded[name] = value
 				if (Number.isSafeInteger(res.versions?.[name])) inference.versions[name] = res.versions[name]
 			} else {
 				log(`auth writeback rejected for ${name}:`, res?.error ?? 'unknown')
 				if (Number.isSafeInteger(res?.current_version)) inference.versions[name] = res.current_version
+				// Once the proxy is stopped nothing newer follows, so only a version conflict
+				// (the secret has changed since, maybe by this push) ends the retries.
+				else if (inference.renewed) continue
 				inference.seeded[name] = value
 			}
 		} catch (e) {
 			log('auth writeback failed:', String(e))
 		}
 	}
+}
+
+/** End the on-box proxy, so that nothing on this box can renew the login any more. What the
+ *  proxy renewed before that is still pushed, by the heartbeat and the end of the task too if
+ *  need be: the login it replaced no longer works. Later changes of the files are not. */
+async function stopProxy() {
+	const proc = inference.cpaProc
+	if (!proc) return
+	if (proc.exitCode === null && proc.signalCode === null) {
+		const ended = new Promise((r) => proc.once('exit', r))
+		proc.kill('SIGTERM')
+		const hard = setTimeout(() => proc.kill('SIGKILL'), 5000)
+		await ended
+		clearTimeout(hard)
+	}
+	inference.cpaProc = null
+	inference.renewed = readProxyLogins()
+	await writebackInferenceAuth()
 }
 
 /** Box RAM in MiB from /proc/meminfo (null off-Linux). */
@@ -700,6 +731,15 @@ function harnessEnv() {
 		delete env.ANTHROPIC_BASE_URL
 		return env
 	}
+	if (grokBuild) {
+		// No key for pay-per-token billing, and no variable that overrides the config.toml.
+		for (const k of Object.keys(env)) if (/^(XAI|GROK|CLAUDE|ANTHROPIC)_/.test(k)) delete env[k]
+		env.GROK_HOME = grokHome()
+		// The access cannot be renewed here, so it is used to its end: by default the CLI runs
+		// the helper again before every request in the last 300 s.
+		env.GROK_AUTH_EARLY_INVALIDATION_SECS = '0'
+		return env
+	}
 	const model = missionModel ?? (ROUTE === 'codex' ? (cfg.CODEX_MODEL ?? 'gpt-5.6-sol') : (cfg.GROK_MODEL ?? 'grok-4.6'))
 	env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:8317'
 	env.ANTHROPIC_AUTH_TOKEN = inference.cpaKey
@@ -719,6 +759,7 @@ let stopping = false
 let missionModel = null // per-mission model override from the task payload
 let missionEffort = null // per-mission effort level from the task payload
 let effortReported = false // reruns apply the same level: one note is enough
+let grokBuild = false // the task runs in the Grok Build CLI (payload `harness`), not in Claude Code
 let policy = null // the OS sandbox the harness runs in (runPolicy), set per task
 let turn = null // the running harness turn: { notify(text) → false if it cannot take a notice yet }
 
@@ -726,11 +767,22 @@ let turn = null // the running harness turn: { notify(text) → false if it cann
 const EFFORT_LEVELS = ['low', 'medium', 'high']
 const EFFORT_ROUTES = ['claude', 'antigravity']
 
+// The `harness` contract (#166), declared the same way. Absent means claude-code.
+const HARNESSES = ['claude-code', 'grok-build']
+
+/** Why this box must not run a payload with this `harness`, or null. */
+function harnessRefusal(harness) {
+	if (harness === undefined || harness === 'claude-code') return null
+	if (!HARNESSES.includes(harness)) return `unknown harness ${JSON.stringify(harness)}: must be one of ${HARNESSES.join(', ')}`
+	if (ROUTE !== 'grok') return `harness ${harness} is not supported on route ${ROUTE}`
+	return null
+}
+
 /** Why this box must not run a payload with this `effort`, or null (absent = none). */
-function effortRefusal(effort) {
+function effortRefusal(effort, harness) {
 	if (effort === undefined) return null
 	if (!EFFORT_LEVELS.includes(effort)) return `invalid effort ${JSON.stringify(effort)}: must be one of ${EFFORT_LEVELS.join(', ')}`
-	if (!EFFORT_ROUTES.includes(ROUTE)) return `effort is not supported on route ${ROUTE}`
+	if (!EFFORT_ROUTES.includes(ROUTE) && harness !== 'grok-build') return `effort is not supported on route ${ROUTE}`
 	return null
 }
 
@@ -797,24 +849,23 @@ function thoughtLevelOption(configOptions) {
 	return Array.isArray(configOptions) ? configOptions.find((o) => o?.id === 'thought_level') : undefined
 }
 
-// Drives the native Antigravity CLI (`antigravity acp`, v1.5.14+) headlessly
-// over stdio JSON-RPC 2.0, enabling native nested subagents and Fermi /box/mcp.
 const ACP_ASYNC_IDLE_MS = Number(cfg.ACP_ASYNC_IDLE_MS ?? 180_000)
 const ACP_ASYNC_SETTLE_MS = Number(cfg.ACP_ASYNC_SETTLE_MS ?? 3_000)
 
-function runAntigravityAcp(prompt) {
+// Drives an ACP agent headlessly over stdio JSON-RPC 2.0, with the Fermi /box/mcp server.
+// `spec` holds what differs between the CLIs:
+//   name, bin, args   the command
+//   methodId          the `authenticate` method; signInMs bounds it, signInFailed(e) words its error
+//   signInNeeded      (output, prompted) → the result text if the CLI wants an interactive sign-in
+//   asyncTool         titles of the tool calls that can outlive the turn
+//   configure         ({ session, setOption }) sets or checks the session's options before the prompt
+//   errorDetail, errorStatus          how an error is reported
+//   scrub             takes secrets out of the stderr, which is then passed on by whole lines
+function runAcp(prompt, spec) {
 	return new Promise((resolvePromise) => {
 		const env = harnessEnv()
 		if (policy.sandboxed) mkdirSync((env.TMPDIR = join(env.HOME, '.tmp')), { recursive: true })
-		const acpArgs = [
-			'acp',
-			'--gemini-dir',
-			agyHome(),
-			'--app-data-dir',
-			'antigravity-acp',
-			'--dangerously-skip-permissions',
-		]
-		const [cmd, argv] = policy.wrap(AGY_BIN, acpArgs)
+		const [cmd, argv] = policy.wrap(spec.bin, spec.args)
 		child = spawn(cmd, argv, {
 			cwd: WORKDIR,
 			env,
@@ -823,6 +874,7 @@ function runAntigravityAcp(prompt) {
 		const proc = child
 		proc.stdin.on('error', () => {})
 		let err = ''
+		let errLine = '' // with spec.scrub: the stderr after its last newline, not scrubbed yet
 		let buf = ''
 		let assistantText = ''
 		let turns = 0
@@ -870,9 +922,13 @@ function runAntigravityAcp(prompt) {
 			}
 		}
 
+		// The last word of an unfinished line can be a part of a secret, which no scrub finds.
+		const unfinishedErr = () => spec.scrub(errLine).replace(/(?<!\S)\S+$/, '[cut]') // the lookbehind keeps a long word from taking quadratic time
+
 		const finish = (payload) => {
 			if (settled) return
 			settled = true
+			if (spec.scrub) payload.err = spec.scrub(payload.err + unfinishedErr())
 			clearInterval(reporter)
 			if (asyncDoneTimer) clearTimeout(asyncDoneTimer)
 			if (asyncIdleTimer) clearTimeout(asyncIdleTimer)
@@ -890,7 +946,7 @@ function runAntigravityAcp(prompt) {
 				subtype: ok ? 'success' : 'error',
 				is_error: !ok,
 				api_error_status: null,
-				result: assistantText.trim() || (ok ? '' : `antigravity stopped: ${stopReason}`),
+				result: assistantText.trim() || (ok ? '' : `${spec.name} stopped: ${stopReason}`),
 				total_cost_usd: 0,
 				stop_reason: stopReason,
 			}
@@ -934,8 +990,9 @@ function runAntigravityAcp(prompt) {
 				send({ jsonrpc: '2.0', id, method, params })
 			})
 
-		const checkOauthPrompt = (text) => {
-			if (!/https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth/.test(text)) return false
+		const checkSignIn = (text) => {
+			const result = spec.signInNeeded(text, prompted)
+			if (!result) return false
 			finish({
 				code: 1,
 				resultEvent: {
@@ -943,7 +1000,7 @@ function runAntigravityAcp(prompt) {
 					subtype: 'error',
 					is_error: true,
 					api_error_status: 401,
-					result: 'API Error: 401 Antigravity OAuth sign-in required (AGY_ACP_TOKEN expired or invalid)',
+					result,
 				},
 				err,
 			})
@@ -962,7 +1019,7 @@ function runAntigravityAcp(prompt) {
 				const line = raw.startsWith('{') ? '' : raw
 				lastActivity = Date.now()
 				stuckNoted = false
-				if (checkOauthPrompt(line)) return
+				if (checkSignIn(line)) return
 				let msg
 				try {
 					msg = JSON.parse(raw)
@@ -1018,7 +1075,7 @@ function runAntigravityAcp(prompt) {
 					} else if (u.sessionUpdate === 'tool_call') {
 						turns++
 						lastTool = u.title || u.toolCall?.title || u.kind || lastTool
-						if (/invoke_subagent|start_subagent|run_workflow/i.test(String(lastTool))) {
+						if (spec.asyncTool.test(String(lastTool))) {
 							sawAsyncTool = true
 							lastAsyncIdx = assistantText.length
 						}
@@ -1041,10 +1098,19 @@ function runAntigravityAcp(prompt) {
 		})
 
 		proc.stderr.on('data', (d) => {
-			err = appendCapped(err, d)
-			process.stderr.write(d)
-			checkOauthPrompt(String(d))
+			let text = d
+			if (spec.scrub) {
+				errLine += d
+				const end = errLine.lastIndexOf('\n') + 1
+				text = spec.scrub(errLine.slice(0, end))
+				errLine = errLine.slice(end)
+				if (errLine.length > MAX_ERR_BYTES) errLine = appendCapped('', spec.scrub(errLine), MAX_ERR_BYTES / 2) // half: not again for each chunk
+			}
+			err = appendCapped(err, text)
+			process.stderr.write(text)
+			checkSignIn(String(d))
 		})
+		if (spec.scrub) proc.stderr.on('end', () => process.stderr.write(unfinishedErr()))
 		proc.on('error', (e) => finish({ code: 127, resultEvent: null, err: String(e) }))
 		proc.on('close', (code) => {
 			if (!settled) finish({ code: code ?? 1, resultEvent: null, err })
@@ -1052,14 +1118,14 @@ function runAntigravityAcp(prompt) {
 
 		const failAcp = (e) => {
 			if (settled) return
-			const detail = acpErrorDetail(e)
+			const detail = (spec.errorDetail ?? acpErrorDetail)(e)
 			finish({
 				code: 1,
 				resultEvent: {
 					type: 'result',
 					subtype: 'error',
 					is_error: true,
-					api_error_status: acpErrorStatus(detail),
+					api_error_status: spec.errorStatus ? spec.errorStatus(e, detail) : acpErrorStatus(detail),
 					result: detail,
 				},
 				err,
@@ -1123,7 +1189,15 @@ function runAntigravityAcp(prompt) {
 					clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 					clientInfo: { name: 'fermi-box-runner', version: '1.0.0' },
 				})
-				await rpc('authenticate', { methodId: 'oauth-personal' })
+				let signInTimer
+				const signInLate = new Promise((_, reject) => {
+					if (spec.signInMs) signInTimer = setTimeout(() => reject(new Error('no answer')), spec.signInMs)
+				})
+				await Promise.race([rpc('authenticate', { methodId: spec.methodId }), signInLate])
+					.catch((e) => {
+						throw spec.signInFailed ? spec.signInFailed(e) : e
+					})
+					.finally(() => clearTimeout(signInTimer))
 				const sess = await rpc('session/new', {
 					cwd: WORKDIR,
 					mcpServers: [
@@ -1137,39 +1211,10 @@ function runAntigravityAcp(prompt) {
 				})
 				sessionId = sess?.sessionId
 				if (!sessionId) throw new Error('session/new returned no sessionId')
-				let configOptions = sess.configOptions
-				const setOption = async (configId, value) => {
-					const res = await rpc('session/set_config_option', { sessionId, configId, value })
-					configOptions = res?.configOptions ?? configOptions
-					return res
-				}
-				await setOption('mode', 'auto').catch(() => {})
-				const model = missionModel ?? cfg.ANTIGRAVITY_MODEL
-				if (model) {
-					await setOption('model', model).catch((e) => {
-						if (missionEffort) throw new Error(`effort ${missionEffort} not applied: setting model ${model} failed: ${acpErrorDetail(e)}`)
-						log('antigravity set model failed:', String(e?.message ?? e))
-					})
-				}
-				// `agy acp` has no --effort flag. The level is a session option whose
-				// values depend on the model, so it is matched against what the session
-				// offers now. No prompt is sent unless the session confirms the level.
-				if (missionEffort) {
-					const fail = (why) => {
-						throw new Error(`effort ${missionEffort} not applied: ${why}`)
-					}
-					const option = thoughtLevelOption(configOptions)
-					if (!option) fail('the session does not offer thought_level')
-					// ACP select options are flat or grouped, and carry their id in `value`.
-					const offered = (option.options ?? []).flatMap((o) => o?.options ?? [o]).map((o) => ({ id: o?.value ?? o?.id, name: o?.name }))
-					const matches = (s) => String(s ?? '').trim().toLowerCase() === missionEffort
-					const level = offered.find((o) => matches(o.id)) ?? offered.find((o) => matches(o.name))
-					if (level?.id == null) fail(`thought_level offers only: ${offered.map((o) => o.id).join(', ') || 'nothing'}`)
-					const res = await setOption('thought_level', level.id).catch((e) => fail(`setting thought_level ${level.id} failed: ${acpErrorDetail(e)}`))
-					const current = thoughtLevelOption(res?.configOptions)?.currentValue
-					if (current !== level.id) fail(`the session reports thought_level ${current ?? 'unknown'} after setting ${level.id}`)
-					await reportEffort(current, 'antigravity thought_level')
-				}
+				await spec.configure({
+					session: sess,
+					setOption: (configId, value) => rpc('session/set_config_option', { sessionId, configId, value }),
+				})
 				await ask(prompt)
 			} catch (e) {
 				failAcp(e)
@@ -1178,8 +1223,253 @@ function runAntigravityAcp(prompt) {
 	})
 }
 
+// The native Antigravity CLI (`antigravity acp`, v1.5.14+), with its native nested subagents.
+function runAntigravityAcp(prompt) {
+	return runAcp(prompt, {
+		name: 'antigravity',
+		bin: AGY_BIN,
+		args: [
+			'acp',
+			'--gemini-dir',
+			agyHome(),
+			'--app-data-dir',
+			'antigravity-acp',
+			'--dangerously-skip-permissions',
+		],
+		methodId: 'oauth-personal',
+		signInNeeded: (text) =>
+			/https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth/.test(text)
+				? 'API Error: 401 Antigravity OAuth sign-in required (AGY_ACP_TOKEN expired or invalid)'
+				: null,
+		asyncTool: /invoke_subagent|start_subagent|run_workflow/i,
+		configure: async ({ session, setOption: set }) => {
+			let configOptions = session.configOptions
+			const setOption = async (configId, value) => {
+				const res = await set(configId, value)
+				configOptions = res?.configOptions ?? configOptions
+				return res
+			}
+			await setOption('mode', 'auto').catch(() => {})
+			const model = missionModel ?? cfg.ANTIGRAVITY_MODEL
+			if (model) {
+				await setOption('model', model).catch((e) => {
+					if (missionEffort) throw new Error(`effort ${missionEffort} not applied: setting model ${model} failed: ${acpErrorDetail(e)}`)
+					log('antigravity set model failed:', String(e?.message ?? e))
+				})
+			}
+			// `agy acp` has no --effort flag. The level is a session option whose
+			// values depend on the model, so it is matched against what the session
+			// offers now. No prompt is sent unless the session confirms the level.
+			if (missionEffort) {
+				const fail = (why) => {
+					throw new Error(`effort ${missionEffort} not applied: ${why}`)
+				}
+				const option = thoughtLevelOption(configOptions)
+				if (!option) fail('the session does not offer thought_level')
+				// ACP select options are flat or grouped, and carry their id in `value`.
+				const offered = (option.options ?? []).flatMap((o) => o?.options ?? [o]).map((o) => ({ id: o?.value ?? o?.id, name: o?.name }))
+				const matches = (s) => String(s ?? '').trim().toLowerCase() === missionEffort
+				const level = offered.find((o) => matches(o.id)) ?? offered.find((o) => matches(o.name))
+				if (level?.id == null) fail(`thought_level offers only: ${offered.map((o) => o.id).join(', ') || 'nothing'}`)
+				const res = await setOption('thought_level', level.id).catch((e) => fail(`setting thought_level ${level.id} failed: ${acpErrorDetail(e)}`))
+				const current = thoughtLevelOption(res?.configOptions)?.currentValue
+				if (current !== level.id) fail(`the session reports thought_level ${current ?? 'unknown'} after setting ${level.id}`)
+				await reportEffort(current, 'antigravity thought_level')
+			}
+		},
+	})
+}
+
+// ---- Grok Build CLI (#166) ------------------------------------------------------
+// The grok route's second harness, on request only. The runner installs this one version,
+// checked by its hash, and runs no other.
+const GROK_BUILD = {
+	version: '1.0.116',
+	cpu: 'linux-x64',
+	url: 'https://x.ai/cli/grok-1.0.116-linux-x86_64',
+	bytes: 217_900_104,
+	sha256: '96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0',
+}
+const GROK_BUILD_MODEL = 'grok-4.7'
+// Beside CPA_DIR: the unit lets the runner write there, and the agent's sandbox does not.
+const GROK_BUILD_DIR = cfg.GROK_BUILD_DIR ?? resolve(CPA_DIR, '..', 'grok-build')
+const GROK_DOWNLOAD_MS = 10 * 60_000
+const GROK_SIGN_IN_MS = Number(cfg.GROK_SIGN_IN_MS ?? 60_000)
+const grokBin = () => join(GROK_BUILD_DIR, `grok-${GROK_BUILD.version}`)
+const grokHome = () => join(cfg.HOME ?? process.env.HOME ?? '/root', '.fermi-grok')
+
+/** Put the pinned CLI in place, or throw the cause. An installed one is checked again. */
+async function installGrokBuild() {
+	const cpu = `${process.platform}-${process.arch}`
+	if (cpu !== GROK_BUILD.cpu) throw new Error(`no binary for ${cpu}: version ${GROK_BUILD.version} is pinned for ${GROK_BUILD.cpu} only`)
+	const bin = grokBin()
+	if (existsSync(bin)) {
+		const hash = createHash('sha256')
+		for await (const chunk of createReadStream(bin)) hash.update(chunk)
+		if (hash.digest('hex') === GROK_BUILD.sha256) return
+		rmSync(bin)
+	}
+	const part = `${bin}.part`
+	try {
+		const hash = createHash('sha256')
+		try {
+			mkdirSync(GROK_BUILD_DIR, { recursive: true })
+			const res = await fetch(GROK_BUILD.url, { signal: AbortSignal.timeout(GROK_DOWNLOAD_MS) })
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			let size = 0
+			const check = async function* (chunks) {
+				for await (const chunk of chunks) {
+					size += chunk.length
+					if (size > GROK_BUILD.bytes) throw new Error(`more than the expected ${GROK_BUILD.bytes} bytes`)
+					hash.update(chunk)
+					yield chunk
+				}
+			}
+			await pipeline(res.body, check, createWriteStream(part, { fd: openSync(part, 'w', 0o600) }))
+		} catch (e) {
+			throw new Error(`download failed: ${e?.cause?.message ?? e?.message ?? e}`)
+		}
+		const sum = hash.digest('hex')
+		if (sum !== GROK_BUILD.sha256) throw new Error(`wrong checksum: the download has sha256 ${sum}, version ${GROK_BUILD.version} has ${GROK_BUILD.sha256}`)
+		chmodSync(part, 0o755)
+		renameSync(part, bin)
+	} finally {
+		rmSync(part, { force: true })
+	}
+}
+
+// The CLI's `auth_provider_command`: prints the access of the box's xAI login, never the
+// refresh token. The CLI quotes its stderr in errors, so that has the reason only.
+const grokAuthHelper = (loginFile) => `// Written by box-runner.mjs for the Grok Build CLI.
+import { readFileSync } from 'node:fs'
+const fail = (why) => {
+	console.error(why)
+	process.exit(1)
+}
+let login
+try {
+	login = JSON.parse(readFileSync(${JSON.stringify(loginFile)}, 'utf8'))
+} catch {
+	fail('this box has no readable xAI login')
+}
+const token = login?.access_token
+if (typeof token !== 'string' || !token) fail('the xAI login of this box has no access token')
+let ends = Date.parse(login.expired)
+if (Number.isNaN(ends)) {
+	try {
+		ends = JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).exp * 1000
+	} catch {}
+}
+if (!Number.isFinite(ends)) fail('the xAI login of this box does not say when its access ends')
+const left = Math.floor((ends - Date.now()) / 1000)
+if (left <= 0) fail('the xAI access of this box has ended')
+console.log(JSON.stringify({ access_token: token, expires_in: left }))
+`
+
+/** A fresh private home for the CLI. By default it also loads the hooks, MCP servers and
+ *  skills of Claude and Cursor from HOME; and it reads the rules files (AGENTS.md, CLAUDE.md)
+ *  of a repository only if it trusts the folder. Returns the path of the auth helper. */
+function writeGrokHome() {
+	const home = grokHome()
+	rmSync(home, { recursive: true, force: true })
+	mkdirSync(home, { recursive: true, mode: 0o700 })
+	const helper = join(home, 'auth-helper.mjs')
+	writeFileSync(helper, grokAuthHelper(resolve(CPA_DIR, CPA_AUTH_FILES.CPA_AUTH_XAI)), { mode: 0o600 })
+	const sh = (s) => `'${s.replaceAll("'", `'\\''`)}'` // the CLI runs the command with sh -c
+	const cells = ['skills', 'rules', 'agents', 'mcps', 'hooks', 'sessions'].map((c) => `${c} = false`)
+	writeFileSync(
+		join(home, 'config.toml'),
+		[
+			'[cli]',
+			'auto_update = false',
+			'[features]',
+			'telemetry = false',
+			'[telemetry]',
+			'trace_upload = false',
+			'[compat.claude]',
+			...cells,
+			'[compat.cursor]',
+			...cells,
+			'[folder_trust]',
+			'enabled = false',
+			'[auth]',
+			`auth_provider_command = ${JSON.stringify(`${sh(process.execPath)} ${sh(helper)}`)}`,
+			'',
+		].join('\n'),
+		{ mode: 0o600 },
+	)
+	return helper
+}
+
+function grokErrorDetail(e) {
+	return typeof e?.data?.message === 'string' ? e.data.message : acpErrorDetail(e)
+}
+
+function grokErrorStatus(e, detail) {
+	const status = Number(e?.data?.http_status ?? detail.match(/\bstatus (\d{3})\b/)?.[1])
+	return status || (/\b402\b|payment required/i.test(detail) ? 402 : acpErrorStatus(detail))
+}
+
+let grokReported = false // a rerun has the same version, model and effort: one note per task
+
+function runGrokBuild(prompt) {
+	const failed = (status, result) =>
+		Promise.resolve({ code: 1, resultEvent: { type: 'result', subtype: 'error', is_error: true, api_error_status: status, result }, err: '' })
+	const signInError = (why) => `xAI sign-in failed: ${why}`
+	const env = harnessEnv()
+	const helper = writeGrokHome()
+	// Asked before the CLI is: when its helper fails, the CLI starts a browser sign-in.
+	let access
+	try {
+		access = JSON.parse(execFileSync(process.execPath, [helper], { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 })).access_token
+	} catch (e) {
+		return failed(401, signInError(String(e?.stderr ?? '').trim() || 'the auth helper failed'))
+	}
+	let version
+	try {
+		const [cmd, argv] = policy.wrap(grokBin(), ['--version'])
+		version = String(execFileSync(cmd, argv, { cwd: WORKDIR, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 })).match(/\d+\.\d+\.\d+\S*/)?.[0]
+	} catch (e) {
+		return failed(null, `grok --version failed: ${String(e?.stderr ?? '').trim() || e?.message}`)
+	}
+	if (version !== GROK_BUILD.version) return failed(null, `grok --version says ${version ?? 'nothing'}, not ${GROK_BUILD.version}`)
+	const scrub = (s) => s.replaceAll(access, '[token]').replace(/[\w.+-]{1,64}@[\w-]+(\.[\w-]+)+/g, '[email]')
+	const model = missionModel ?? GROK_BUILD_MODEL
+	return runAcp(prompt, {
+		name: 'grok-build',
+		bin: grokBin(),
+		args: ['agent', '-m', model, ...(missionEffort ? ['--reasoning-effort', missionEffort] : []), '--always-approve', 'stdio'],
+		methodId: 'grok.com',
+		signInMs: GROK_SIGN_IN_MS,
+		// The error can name the account, so only its status or code is reported.
+		signInFailed: (e) =>
+			Object.assign(new Error(signInError(e instanceof Error ? e.message : `the CLI answered with error ${e?.code ?? 'unknown'}`)), {
+				data: { http_status: e?.data?.http_status ?? 401 },
+			}),
+		// After the start this text can be part of the agent's work.
+		signInNeeded: (text, prompted) => (!prompted && /signing in with browser/i.test(text) ? signInError('the CLI did not accept the access of this box') : null),
+		asyncTool: /spawn_subagent/i,
+		errorDetail: (e) => scrub(e instanceof Error ? e.message : grokErrorDetail(e)),
+		errorStatus: grokErrorStatus,
+		scrub,
+		configure: async ({ session }) => {
+			const current = (id) => (Array.isArray(session.configOptions) ? session.configOptions : []).find((o) => o?.id === id)?.currentValue
+			// The CLI takes another model than an unknown one asked for, without an error.
+			if (current('model') !== model) throw new Error(`model ${model} not applied: the session reports model ${current('model') ?? 'unknown'}`)
+			const effort = current('reasoning_effort')
+			if (missionEffort && effort !== missionEffort) throw new Error(`effort ${missionEffort} not applied: the session reports reasoning_effort ${effort ?? 'unknown'}`)
+			if (grokReported) return
+			grokReported = true
+			const note = `harness=grok-build version=${version} model=${model} effort=${effort ?? 'unknown'}`
+			log(note)
+			await api('/box/report', { note }).catch(() => {})
+		},
+	})
+}
+
 function runHarness(prompt, resumeSessionId = null) {
 	if (ROUTE === 'antigravity') return runAntigravityAcp(prompt)
+	if (grokBuild) return runGrokBuild(prompt)
 	return new Promise((resolvePromise) => {
 		const args = [
 			'-p',
@@ -1364,6 +1654,8 @@ function buildPrompt(payload, followups, sessions = [], resumed = false) {
 		)
 	}
 	if (payload.repo) parts.push(`\nRepository: ${payload.repo} (base branch: ${payload.branch ?? 'default'}). Clone it into the working directory, work on your own branch, and push a PR when done.`)
+	// Its session starts above the clone, so the CLI has not loaded the clone's rules files.
+	if (payload.repo && grokBuild) parts.push('After the clone, read the AGENTS.md and CLAUDE.md files at its root, if it has them, and follow them.')
 	if (payload.skills?.length) parts.push(`\nLoad these Fermi skills before starting: ${payload.skills.join(', ')}.`)
 	parts.push(`\nPROOF CONTRACT (JSON, checked MECHANICALLY — completion is refused if it fails; text claims count for nothing): ${payload.proof_contract}`)
 	parts.push('\nSave any proof files (screenshots, logs, diffs) into the ./artifacts/ directory — they are uploaded automatically when you finish.')
@@ -2332,7 +2624,7 @@ async function main() {
 	for (;;) {
 		let poll
 		try {
-			poll = await api('/box/poll', { lease_minutes: 60, supports: ['effort'] })
+			poll = await api('/box/poll', { lease_minutes: 60, supports: ['effort', 'harness:grok-build'] })
 		} catch (e) {
 			if (String(e.message) === 'revoked') powerOff()
 			pollFailed = true
@@ -2403,8 +2695,8 @@ async function main() {
 				await api('/box/report', { note: policy.banner }).catch(() => {})
 			}
 			const payload = JSON.parse(poll.task.payload)
-			const badEffort = effortRefusal(payload.effort)
-			if (badEffort) await refuse(badEffort)
+			const badLaunch = harnessRefusal(payload.harness) ?? effortRefusal(payload.effort, payload.harness)
+			if (badLaunch) await refuse(badLaunch)
 			missionModel = payload.model || null
 			missionEffort = payload.effort ?? null
 			const followups = pendingFollowups.splice(0)
@@ -2449,12 +2741,17 @@ async function main() {
 				})
 				powerOff()
 			}
+			if (payload.harness === 'grok-build') {
+				await installGrokBuild().catch((e) => refuse(`harness grok-build: ${e.message}`))
+				await stopProxy()
+				grokBuild = true
+			}
 			await api('/box/report', { note: `${resumed ? 'resumed' : 'claimed'} ${poll.task.id}; leasing ${(payload.sessions ?? []).length} session(s)` }).catch(() => {})
 			const sessions = await leaseSessions(payload)
 			await api('/box/report', { note: `leased ${sessions.length}: ${sessions.map((s) => s.name).join(',') || 'none'}; helper=${sessions.length ? existsSync(join(WORKDIR, 'fermi-browser')) : 'n/a'}; spawning` }).catch(() => {})
 			log(`running task ${poll.task.id}${sessions.length ? ` (${sessions.length} session(s) leased)` : ''}`)
 			const resumeSid = resumed && ROUTE === 'claude' ? readSavedSessionId() : null
-			// antigravity reports the level its session confirms (runAntigravityAcp).
+			// antigravity reports the level its session confirms (runAntigravityAcp), grok-build in its own note (runGrokBuild).
 			if (missionEffort && ROUTE === 'claude') await reportEffort(missionEffort, 'claude --effort')
 			saveState({ phase: 'harness', ...memSample() })
 			let { code, resultEvent, err, endedBy = 'harness-exit', timeLimit, unfinished } = await runHarnessUntilLimit(payload, buildPrompt(payload, followups, sessions, resumed), resumeSid)
@@ -2540,7 +2837,7 @@ async function main() {
 					inference_cost_usd: 0,
 				})
 			}
-			await writebackInferenceAuth()
+			await writebackInferenceAuth(inference.renewed ? 2 : 0)
 			log(`task ${poll.task.id} ${status}`)
 			// One agent, one box: after the main task resolves, we are done.
 			powerOff()
