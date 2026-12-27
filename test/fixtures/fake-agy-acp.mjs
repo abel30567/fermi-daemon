@@ -8,6 +8,7 @@
 //   sign_in_error answers authenticate with the RPC error of 1.5.14 without a valid login
 //   auth_required answers session/new with the RPC error of 1.5.14 without a valid login
 //   oauth_quoted  success, with the OAuth URL in the tool call, its output and the message text
+//   sign_in_quoted answers session/prompt with the RPC error in FAKE_RPC_ERROR
 //   429           returns a JSON-RPC RESOURCE_EXHAUSTED / 429 error on session/prompt
 //   slow          emits tool_call, stalls until FAKE_STALL_FILE appears, then finishes
 //   crash         writes to stderr and exits 3
@@ -140,6 +141,8 @@ async function handle(msg) {
         error: { code: -32000, message: 'RESOURCE_EXHAUSTED: 429 quota exceeded' },
       })
     }
+    if (mode === 'sign_in_quoted')
+      return send({ jsonrpc: '2.0', id: msg.id, error: JSON.parse(process.env.FAKE_RPC_ERROR) })
     if (mode === 'oauth_quoted') {
       const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-fake-1', update: u } })
       update({ sessionUpdate: 'tool_call', toolCallId: 'c1', title: `grep ${OAUTH_URL}`, kind: 'execute' })

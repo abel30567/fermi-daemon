@@ -536,6 +536,19 @@ describe('antigravity headless ACP route', () => {
     assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'quoted ok', inference_cost_usd: 0 }], r.out)
   })
 
+  // Measured on main: each of these errors keeps its own reason when it quotes the sign-in's words.
+  for (const [error, reason] of [
+    [{ code: -32000, message: 'RESOURCE_EXHAUSTED: 429 quota exceeded', data: 'or run `agy acp --login`' }, /^harness api_error 429: RESOURCE_EXHAUSTED/],
+    [{ code: -32603, message: '503 UNAVAILABLE', data: 'or run `agy acp --login`' }, /^harness api_error 503: 503 UNAVAILABLE/],
+    [{ code: -32000, message: 'Tool failed: run `agy acp --login`' }, /^harness unknown_error: Tool failed/],
+    [{ code: -32000, message: 'Authentication required by MCP server "github"' }, /^harness api_error auth: Authentication required by MCP/],
+  ])
+    test(`ISSUE-168: an error that only quotes the sign-in keeps its reason (${error.message})`, async () => {
+      const r = await runAgyBox({ mode: 'sign_in_quoted', env: { FAKE_RPC_ERROR: JSON.stringify(error) } })
+      assert.equal(r.completes[0].status, 'failed', r.out)
+      assert.match(r.completes[0].result, reason)
+    })
+
   test('RESOURCE_EXHAUSTED / 429 RPC error maps to harness api_error 429', async () => {
     const r = await runAgyBox({ mode: '429' })
     assert.equal(r.code, 0, r.out)

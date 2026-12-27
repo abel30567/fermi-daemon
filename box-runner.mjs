@@ -602,8 +602,9 @@ function acpErrorDetail(e) {
 	]
 		.filter(Boolean)
 		.join(': ')
-	// How the Antigravity CLI (1.5.14) asks for a sign-in: an RPC error without the address.
-	if (ROUTE === 'antigravity' && /`agy acp --login`|^Authentication required\b/.test(detail))
+	// The two RPC errors with which the Antigravity CLI (1.5.14) asks for a sign-in. Other errors can quote their words.
+	const signIn = (e?.code === -32000 && e.message === 'Authentication required') || (e?.code === -32603 && /^No browser is available here\b/.test(e.message))
+	if (ROUTE === 'antigravity' && signIn)
 		return `API Error: 401 Antigravity OAuth sign-in required (AGY_ACP_TOKEN expired or invalid): ${detail}`
 	return detail
 }
