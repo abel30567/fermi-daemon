@@ -698,12 +698,17 @@ function acpErrorStatus(text) {
 }
 
 function acpErrorDetail(e) {
-	return [
+	const detail = [
 		typeof e?.message === 'string' ? e.message : String(e),
 		e?.data != null ? (typeof e.data === 'string' ? e.data : JSON.stringify(e.data)) : '',
 	]
 		.filter(Boolean)
 		.join(': ')
+	// The two RPC errors with which the Antigravity CLI (1.5.14) asks for a sign-in. Other errors can quote their words.
+	const signIn = (e?.code === -32000 && e.message === 'Authentication required') || (e?.code === -32603 && /^No browser is available here\b/.test(e.message))
+	if (ROUTE === 'antigravity' && signIn)
+		return `API Error: 401 Antigravity OAuth sign-in required (AGY_ACP_TOKEN expired or invalid): ${detail}`
+	return detail
 }
 
 /** The `thought_level` entry of an ACP `configOptions` list. */
@@ -874,15 +879,17 @@ function runAcp(prompt, spec) {
 			let nl
 			// biome-ignore lint/suspicious/noAssignInExpressions: line splitter
 			while ((nl = buf.indexOf('\n')) >= 0) {
-				const line = buf.slice(0, nl).trim()
+				const raw = buf.slice(0, nl).trim()
 				buf = buf.slice(nl + 1)
-				if (!line) continue
+				if (!raw) continue
+				// An ACP message can quote a sign-in address (tool output, model text): only plain text is a prompt.
+				const line = raw.startsWith('{') ? '' : raw
 				lastActivity = Date.now()
 				stuckNoted = false
 				if (checkSignIn(line)) return
 				let msg
 				try {
-					msg = JSON.parse(line)
+					msg = JSON.parse(raw)
 				} catch {
 					continue
 				}
