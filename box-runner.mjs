@@ -449,10 +449,85 @@ function memSummary() {
 	}
 }
 
+// Push guard (#169): the agent's git runs every hook from a folder of the runner. Its pre-push
+// refuses main and master on GitHub, against accidents (a test suite's push that reaches the
+// real repository), not against intent. A repository's own hooks are hidden by it, so each
+// script hands over to them.
+const GUARD_HOOKS =
+	'applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate post-index-change p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit'.split(' ')
+const GUARD_MARK = '.fermi-push-guard' // tells a guard folder (also another runner's) from a repository's: no endless loop
+const GUARD_SCRIPT = `#!/bin/sh
+# Written by box-runner.mjs: refuses a push to main or master on GitHub, then runs the repository's own hook.
+name=\${0##*/}
+if [ "$name" = pre-push ]; then
+	refs=$(cat; echo x) # the x keeps the last newline
+	url=$(printf %s "$2" | tr '[:upper:]' '[:lower:]')
+	case $url in
+		file://*) host= ;;
+		*://*) host=\${url#*://}; host=\${host%%/*} ;;
+		*:*) host=\${url%%:*} ;;
+		*) host= ;;
+	esac
+	case $host in */*) host= ;; esac # a local path with a colon
+	host=\${host##*@}
+	case \${host%%:*} in github.com | www.github.com | ssh.github.com)
+		case $refs in *' refs/heads/main '* | *' refs/heads/master '*)
+			echo 'Push refused: this box must not push to main or master on GitHub. Push another branch and open a pull request.' >&2
+			exit 1
+		esac
+	esac
+fi
+# The folder git would use without this one: the last core.hooksPath that is no guard, else hooks in the common git dir.
+dir=
+set -f
+IFS='
+'
+for d in $(git config --path --get-all core.hooksPath 2>/dev/null); do
+	[ -e "$d/${GUARD_MARK}" ] || dir=$d
+done
+[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir 2>/dev/null)/hooks
+if [ ! -x "$dir/$name" ] || [ -e "$dir/${GUARD_MARK}" ]; then
+	[ "$name" = push-to-checkout ] || exit 0
+	# That this hook exists turns off git's own update of the working tree (receive.denyCurrentBranch=updateInstead).
+	cd "$GIT_WORK_TREE" && git update-index -q --ignore-submodules --refresh &&
+		git diff-files --quiet --ignore-submodules -- &&
+		git diff-index --quiet --cached --ignore-submodules "$(git rev-parse -q --verify HEAD || git hash-object -t tree /dev/null)" -- &&
+		exec git read-tree -u -m "$1"
+	echo 'The working tree has changes' >&2
+	exit 1
+fi
+[ "$name" = pre-push ] || exec "$dir/$name" "$@"
+printf %s "\${refs%x}" 2>/dev/null | "$dir/$name" "$@"
+`
+let guardDir = null // null: no guard, git runs the repository's hooks itself
+
+async function installPushGuard() {
+	const { HOME } = harnessEnv()
+	const dir = join(HOME, '.fermi-git-hooks')
+	try {
+		rmSync(dir, { recursive: true, force: true })
+		mkdirSync(dir, { recursive: true })
+		for (const name of GUARD_HOOKS) writeFileSync(join(dir, name), GUARD_SCRIPT, { mode: 0o755 })
+		writeFileSync(join(dir, GUARD_MARK), '')
+		guardDir = dir
+		// For a command that runs without the GIT_CONFIG_* of harnessEnv().
+		execFileSync('git', ['config', '--global', '--replace-all', 'core.hooksPath', dir], { env: { ...process.env, HOME }, stdio: 'pipe' })
+	} catch (e) {
+		const note = `push guard ${guardDir ? 'only in the agent environment' : 'off'}: ${String(e.message ?? e).slice(0, 300)}`
+		log(note)
+		await api('/box/report', { note }).catch(() => {})
+	}
+}
+
 /** Model routing, mirroring the cpa-env pattern: proxy routes pin every
  *  model tier so subagents cannot silently fall back to a billed account. */
 function harnessEnv() {
 	const env = { ...process.env, HOME: cfg.HOME ?? process.env.HOME ?? '/root' }
+	if (guardDir) {
+		// Beats a repository's own core.hooksPath (husky), which beats the global one.
+		const n = Number(env.GIT_CONFIG_COUNT) || 0
+		Object.assign(env, { GIT_CONFIG_COUNT: `${n + 1}`, [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: guardDir })
+	}
 	// Heap guard (fermi-daemon#7): on 2026-10-06 the kernel OOM-killed `node`
 	// mid-task on t3.small boxes, systemd restarted the runner, and the agent
 	// idled until TTL. Capping V8's old space at ~75% of RAM turns that into an
@@ -2121,6 +2196,7 @@ async function main() {
 	await api('/box/heartbeat', {}, 2)
 	deliverReasons()
 	await bootstrapInference()
+	await installPushGuard()
 	saveState({ phase: 'poll' })
 
 	const pendingFollowups = []

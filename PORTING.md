@@ -206,6 +206,15 @@ The runner execs git with argument arrays, refuses a task whose `branch` is not
 proof command without a shell: plain words only, split on spaces; anything
 else (or an empty command) is left to the server-side check.
 
+Push guard (issue #169): a push that updates or deletes `main` or `master` on github.com is
+refused; open a pull request. Local folders and `file://` remotes are not affected. It is
+against accidents, not against intent (`--no-verify` gets past it). At start the runner writes
+a hook for every git event to `~/.fermi-git-hooks` and sets `core.hooksPath` to it, in the
+agent's environment (`GIT_CONFIG_COUNT`, which beats a repository's own setting) and in the
+global git config. Each hook then runs the repository's own one. If the folder cannot be
+written, the run goes on without the guard and a `push guard off: ...` note says why. A tool
+that installs hooks where `core.hooksPath` points sees this folder, not the repository's.
+
 Shutdown is triple-redundant: the runner powers off after its task (or after
 10 idle minutes), user-data schedules a TTL `shutdown -h`, and the worker-side
 reaper terminates anything that outlives its lease, heartbeat, or budget.

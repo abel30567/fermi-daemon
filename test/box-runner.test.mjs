@@ -2037,6 +2037,247 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   })
 })
 
+describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
+  const REFUSED = /^Push refused: .* open a pull request\.$/m
+  const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'i169-')))
+  const script = (file, text) => (mkdirSync(dirname(file), { recursive: true }), writeFileSync(file, `#!/bin/sh\n${text}\n`), chmodSync(file, 0o755), file)
+
+  // Runs a box whose harness first runs `cmd`, and keeps the environment it had.
+  async function box(cmd = '', opts = {}) {
+    const dir = tmp()
+    const bin = script(join(dir, 'claude'), `"${process.execPath}" -e 'require("fs").writeFileSync(process.env.HOME + "/env.json", JSON.stringify(process.env))'\n${cmd}\nexec "${process.execPath}" "${FAKE}" "$@"`)
+    const r = await runBox({ ...opts, env: { CLAUDE_BIN: bin, ...opts.env } })
+    assert.equal(r.completes[0]?.status, 'done', r.out)
+    return { ...r, env: JSON.parse(readFileSync(join(r.home, 'env.json'), 'utf8')) }
+  }
+  let shared
+  const agentEnv = async () => (await (shared ??= box())).env
+  const hooksDir = (env) => join(env.HOME, '.fermi-git-hooks')
+  const withoutConfig = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('GIT_CONFIG_')))
+
+  // A clone whose `github` remote is a github.com ssh address. A fake ssh serves it from a local
+  // folder, so the hook sees the real URL and nothing leaves the machine.
+  async function scratch() {
+    const dir = tmp()
+    const remote = join(dir, 'remote.git')
+    const repo = join(dir, 'repo')
+    const env = {
+      ...(await agentEnv()),
+      GIT_SSH_COMMAND: script(join(dir, 'ssh'), `exec git-receive-pack '${remote}'`),
+      GIT_SSH_VARIANT: 'simple',
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com',
+    }
+    const run = (args, o = {}) => {
+      const g = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8', ...o })
+      return { status: g.status, out: g.stdout + g.stderr }
+    }
+    const git = (...args) => {
+      const g = run(args)
+      assert.equal(g.status, 0, `git ${args.join(' ')}: ${g.out}`)
+      return g.out.trim()
+    }
+    mkdirSync(repo)
+    git('init', '-q', '--bare', '-b', 'main', remote)
+    git('init', '-q', '-b', 'main')
+    git('commit', '-q', '--allow-empty', '-m', 'one')
+    git('remote', 'add', 'local', remote)
+    git('remote', 'add', 'github', 'git@GitHub.com:o/r.git')
+    const refs = () => git('ls-remote', remote).split('\n').filter(Boolean).map((l) => l.split('\t')[1]).filter((n) => n !== 'HEAD')
+    const refused = (args, o) => {
+      const before = git('ls-remote', remote)
+      const g = run(args, o)
+      assert.notEqual(g.status, 0, g.out)
+      assert.match(g.out, REFUSED)
+      assert.equal(git('ls-remote', remote), before, 'the remote is unchanged')
+    }
+    return { dir, remote, repo, env, run, git, refs, refused }
+  }
+
+  test('the URL match', async () => {
+    const env = await agentEnv()
+    const push = (url, ref = 'refs/heads/main') =>
+      spawnSync(join(hooksDir(env), 'pre-push'), ['origin', url], { cwd: tmp(), env, encoding: 'utf8', input: `refs/heads/x ${'1'.repeat(40)} ${ref} ${'0'.repeat(40)}\n` })
+    for (const url of [
+      'https://github.com/o/r.git', 'http://github.com/o/r', 'HTTPS://GitHub.COM/o/r', 'https://x-access-token:tok@github.com/o/r', 'https://user@github.com:443/o/r',
+      'ssh://git@github.com/o/r.git', 'ssh://git@github.com:22/o/r.git', 'ssh://git@ssh.github.com:443/o/r.git', 'git@github.com:o/r.git', 'github.com:o/r', 'git@GITHUB.com:/o/r',
+    ]) {
+      const r = push(url)
+      assert.equal(r.status, 1, url)
+      assert.match(r.stderr, REFUSED)
+      assert.equal(r.stderr.trim().split('\n').length, 1)
+      assert.equal(push(url, 'refs/heads/master').status, 1, url)
+      for (const ref of ['refs/heads/feat/main', 'refs/heads/main2', 'refs/tags/main']) assert.equal(push(url, ref).status, 0, `${url} ${ref}`)
+    }
+    for (const url of [
+      '/srv/github.com/o/r', 'github.com', '../github.com', '/srv/x@github.com:o/r', 'file:///srv/github.com/r', 'file://github.com/o/r', 'https://github.com.example.com/o/r',
+      'https://notgithub.com/o/r', 'https://example.com/github.com/r', 'https://example.com/x@github.com/r', 'git@example.com:github.com/r', 'https://github.com@example.com/r',
+    ])
+      assert.equal(push(url).status, 0, url)
+  })
+
+  test('update, delete and one refused ref of several are refused; other branches, tags and local remotes work', async () => {
+    const { git, refs, refused, remote } = await scratch()
+    git('push', '-q', 'local', 'main', 'main:master')
+    git('push', '-q', `file://${remote}`, '--delete', 'master')
+    git('push', '-q', `file://${remote}`, 'main:master')
+    git('commit', '-q', '--allow-empty', '-m', 'two')
+    refused(['push', 'github', 'HEAD:main'])
+    refused(['push', 'github', 'HEAD^{/two}:refs/heads/master'])
+    refused(['push', 'github', '--delete', 'main'])
+    refused(['push', 'github', 'HEAD:feat/a', 'HEAD:main'])
+    git('tag', 'v1')
+    git('push', '-q', 'github', 'HEAD:feat/a', 'v1')
+    git('push', '-q', 'local', 'main')
+    assert.deepEqual(refs(), ['refs/heads/feat/a', 'refs/heads/main', 'refs/heads/master', 'refs/tags/v1'])
+  })
+
+  test('refused with a local core.hooksPath, with GIT_DIR from another folder, in a linked worktree and without GIT_CONFIG_*', async () => {
+    const { dir, repo, env, git, refused } = await scratch()
+    const main = ['push', 'github', 'HEAD:main']
+    refused(main, { env: withoutConfig(env) })
+    refused(main, { cwd: tmp(), env: { ...env, GIT_DIR: join(repo, '.git') } })
+    git('worktree', 'add', '-q', join(dir, 'tree'))
+    refused(main, { cwd: join(dir, 'tree') })
+    for (const path of ['.husky/_', '.githooks']) {
+      git('config', 'core.hooksPath', path)
+      script(join(repo, path, 'pre-push'), 'exit 0')
+      refused(main)
+      refused(main, { cwd: tmp(), env: { ...env, GIT_DIR: join(repo, '.git') } })
+    }
+  })
+
+  // The files husky 9 writes: .husky/_/<hook> sources .husky/_/h, which runs .husky/<hook> with `sh -e`.
+  const husky = (repo) => {
+    for (const h of ['pre-commit', 'commit-msg', 'pre-push']) script(join(repo, '.husky/_', h), '. "$(dirname "$0")/h"')
+    script(join(repo, '.husky/_/h'), 'n=$(basename "$0")\ns=$(dirname "$(dirname "$0")")/$n\n[ ! -f "$s" ] && exit 0\nexport PATH="node_modules/.bin:$PATH"\nsh -e "$s" "$@"\nc=$?\n[ $c != 0 ] && echo "husky - $n script failed (code $c)"\nexit $c')
+    return '.husky'
+  }
+  for (const [name, layout] of [
+    ['husky', (repo, git) => (git('config', 'core.hooksPath', '.husky/_'), husky(repo))],
+    ['.git/hooks', () => '.git/hooks'],
+  ])
+    test(`${name}: the repository's hooks run with their arguments and stdin, and can refuse`, async () => {
+      const { repo, run, git, refs } = await scratch()
+      const at = layout(repo, git)
+      const hook = (h, text) => script(join(repo, at, h), text)
+      const said = (f) => readFileSync(join(repo, f), 'utf8')
+      hook('pre-commit', 'echo ran >> pre-commit.log')
+      hook('commit-msg', 'cat "$1" > msg.log')
+      hook('pre-push', 'echo "$1 $2" > push.log; cat >> push.log')
+      git('commit', '-q', '--allow-empty', '-m', 'a message')
+      assert.equal(said('pre-commit.log'), 'ran\n')
+      assert.equal(said('msg.log'), 'a message\n')
+      const sha = git('rev-parse', 'HEAD')
+      git('push', '-q', 'github', 'HEAD:feat/a')
+      assert.equal(said('push.log'), `github git@GitHub.com:o/r.git\nHEAD ${sha} refs/heads/feat/a ${'0'.repeat(40)}\n`)
+      hook('pre-push', 'exit 3') // reads no stdin
+      assert.notEqual(run(['push', 'github', 'HEAD:feat/b']).status, 0)
+      assert.deepEqual(refs(), ['refs/heads/feat/a'])
+      hook('commit-msg', 'exit 1')
+      assert.notEqual(run(['commit', '--allow-empty', '-m', 'x']).status, 0)
+      hook('commit-msg', 'exit 0')
+      hook('pre-commit', 'exit 1')
+      assert.notEqual(run(['commit', '--allow-empty', '-m', 'x']).status, 0)
+      assert.equal(git('rev-parse', 'HEAD'), sha)
+    })
+
+  test('a hook that is not executable is skipped, and a hooks path that is the guard itself or another one ends', async () => {
+    const { repo, env, git, dir } = await scratch()
+    writeFileSync(join(repo, '.git/hooks/pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o644 })
+    git('commit', '-q', '--allow-empty', '-m', 'x')
+    symlinkSync(hooksDir(env), join(dir, 'link'))
+    for (const path of [hooksDir(env), join(dir, 'link'), hooksDir((await box()).env)]) {
+      git('config', 'core.hooksPath', path)
+      const g = spawnSync('git', ['commit', '--allow-empty', '-m', 'x'], { cwd: repo, env, timeout: 20_000 })
+      assert.equal(g.status, 0, `${path}: ${g.signal} ${g.stderr}`)
+    }
+    rmSync(join(repo, '.git/hooks'), { recursive: true })
+    symlinkSync(hooksDir(env), join(repo, '.git/hooks'))
+    git('config', '--unset', 'core.hooksPath')
+    assert.equal(spawnSync('git', ['commit', '--allow-empty', '-m', 'x'], { cwd: repo, env, timeout: 20_000 }).status, 0)
+  })
+
+  test('a push into a checked-out branch still updates its working tree (updateInstead), or runs its push-to-checkout', async () => {
+    const { dir, repo, git, run } = await scratch()
+    const other = join(dir, 'other')
+    git('init', '-q', '-b', 'main', other)
+    git('-C', other, 'config', 'receive.denyCurrentBranch', 'updateInstead')
+    const push = (text) => {
+      writeFileSync(join(repo, 'f'), text)
+      git('add', 'f')
+      git('commit', '-qm', text)
+      return run(['push', other, 'main'])
+    }
+    for (const text of ['one', 'two']) {
+      const g = push(text)
+      assert.equal(g.status, 0, g.out)
+      assert.equal(readFileSync(join(other, 'f'), 'utf8'), text)
+    }
+    writeFileSync(join(other, 'f'), 'edited')
+    assert.notEqual(push('three').status, 0)
+    assert.equal(readFileSync(join(other, 'f'), 'utf8'), 'edited')
+    script(join(other, '.git/hooks/push-to-checkout'), 'exec git read-tree --reset -u "$1"')
+    const g = run(['push', other, 'main'])
+    assert.equal(g.status, 0, g.out)
+    assert.equal(readFileSync(join(other, 'f'), 'utf8'), 'three')
+  })
+
+  test('GIT_CONFIG_COUNT that is already set keeps its entries, on every route', async () => {
+    for (const env of [{}, { ROUTE: 'codex', CPA_DIR: join(tmp(), 'cpa'), CPA_BIN: '/usr/bin/true' }]) {
+      const r = await box('', { env: { ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'kept' } })
+      const get = (key) => spawnSync('git', ['config', key], { cwd: r.home, env: r.env, encoding: 'utf8' }).stdout.trim()
+      assert.equal(get('user.name'), 'kept')
+      assert.equal(get('core.hooksPath'), hooksDir(r.env))
+    }
+  })
+
+  for (const proc of ['', 'bind'])
+    test(`the guard works inside the sandbox${proc && ' of a Colab box (host /proc)'}`, { skip: !sandboxBackend() && 'no OS sandbox' }, async () => {
+      const { repo, env } = await scratch()
+      const { out, home } = await box(`git -C '${repo}' push github HEAD:main 2> "$HOME/push.txt"; echo "exit $?" >> "$HOME/push.txt"`, { env: { GIT_SSH_COMMAND: env.GIT_SSH_COMMAND, GIT_SSH_VARIANT: 'simple', FERMI_SANDBOX_PROC: proc } })
+      const said = readFileSync(join(home, 'push.txt'), 'utf8')
+      assert.match(said, REFUSED, out)
+      assert.match(said, /^exit 1$/m)
+    })
+
+  test("the runner's own git runs no hook of the repository while it saves unpushed work", async () => {
+    let repo
+    const setup = (work) => {
+      repo = join(work, 'repo')
+      const git = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: repo }).status, 0)
+      mkdirSync(repo)
+      git('init', '-q', '-b', 'main')
+      git('commit', '-q', '--allow-empty', '-m', 'one')
+      writeFileSync(join(repo, 'new.txt'), 'new\n')
+      for (const h of ['post-index-change', 'reference-transaction']) script(join(repo, '.git/hooks', h), `echo ran >> '${work}/hooks.log'`)
+    }
+    const r = await runBox({ mode: 'crash', payload: { prompt: 'do it', proof_contract: 'x', repo: 'o/r' }, setup, env: { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' } })
+    assert.match(r.completes[0].result, /unpushed work saved: /, r.out)
+    assert.equal(existsSync(join(r.work, 'hooks.log')), false)
+  })
+
+  test('a hook folder that cannot be written: the run goes on without the guard and a note says why', async () => {
+    const home = tmp()
+    // Only this folder's writes fail; permissions would not stop a test that runs as root.
+    const preload = join(home, 'no-space.mjs')
+    writeFileSync(
+      preload,
+      `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const write = fs.writeFileSync
+fs.writeFileSync = (f, ...a) => {
+  if (String(f).includes('.fermi-git-hooks')) throw new Error('ENOSPC: no space left on device')
+  return write(f, ...a)
+}
+syncBuiltinESMExports()`,
+    )
+    const r = await box('', { home, env: { NODE_OPTIONS: `--import=${preload}` } })
+    assert.equal(r.notes.filter((n) => n === 'push guard off: ENOSPC: no space left on device').length, 1, r.out)
+    assert.equal('GIT_CONFIG_COUNT' in r.env, false)
+    assert.equal(existsSync(join(home, '.gitconfig')), false)
+  })
+})
+
 describe('ISSUE-157: the proof file and the runner\'s own files are uploaded first', () => {
   const RESULT = { prompt: 'do it', proof_contract: JSON.stringify({ kind: 'artifact', name: 'result.md', min_bytes: 20 }) }
   const env = { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' }
