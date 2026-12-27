@@ -11,7 +11,7 @@
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
@@ -449,19 +449,60 @@ function memSummary() {
 	}
 }
 
-// Push guard (#169): the agent's git runs every hook from a folder of the runner. Its pre-push
-// refuses main and master on GitHub, against accidents (a test suite's push that reaches the
-// real repository), not against intent. A repository's own hooks are hidden by it, so each
-// script hands over to them.
-const GUARD_HOOKS =
-	'applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate post-index-change p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit'.split(' ')
-const GUARD_MARK = '.fermi-push-guard' // tells a guard folder (also another runner's) from a repository's: no endless loop
-const GUARD_SCRIPT = `#!/bin/sh
+// Push guard (#169): refuses a push to main or master on GitHub, against accidents (a test
+// suite's push that reaches the real repository), not against intent. A `git` first on PATH
+// hands every command to the real git; only a push gets our hooks folder, for that one call,
+// so tools that install or list hooks see the repository's own.
+const GUARD_MARK = '.fermi-push-guard' // tells our folders (also another runner's) from others: no endless loop
+const NO_TRACE = 'GIT_TRACE=0 GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0' // our own git calls stay out of a caller's trace
+const shQuote = (s) => `'${s.replaceAll("'", `'\\''`)}'`
+
+const guardWrapper = (dir) => `#!/bin/sh
+# Written by box-runner.mjs: runs the real git, and a push with the hooks of the push guard.
+n=0 skip= push=
+for a; do
+	n=$((n + 1))
+	if [ "$skip" ]; then skip=; continue; fi
+	case $a in
+		-C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix | --shallow-file) skip=1 ;;
+		-*) ;;
+		push) push=1; break ;;
+		*) break ;;
+	esac
+done
+git=
+set -f
+IFS=:
+for d in $PATH; do
+	d=\${d:-.}
+	if [ -x "$d/git" ] && [ ! -d "$d/git" ] && [ ! -e "$d/${GUARD_MARK}" ]; then git=$d/git; break; fi
+done
+unset IFS
+[ "$git" ] || { echo 'git: command not found' >&2; exit 127; }
+c=\${GIT_CONFIG_COUNT:-0}
+case $c in *[!0-9]*) push= ;; esac # git itself reports it
+[ "$push" ] || exec "$git" "$@"
+# The repository's own reference-transaction, asked with git's options before \`push\`.
+own_hook() {
+	for a; do
+		shift
+		[ $((n -= 1)) -le 0 ] || set -- "$@" "$a"
+	done
+	${NO_TRACE} "$git" "$@" rev-parse --path-format=absolute --git-path hooks/reference-transaction 2>/dev/null
+}
+hooks=${shQuote(join(dir, 'push'))}
+# It runs for every ref of a push, so ours is there only if the repository has one.
+[ ! -x "$(own_hook "$@")" ] || hooks=${shQuote(join(dir, 'push-ref'))}
+export GIT_CONFIG_COUNT=$((c + 1)) "GIT_CONFIG_KEY_$c=core.hooksPath" "GIT_CONFIG_VALUE_$c=$hooks"
+exec "$git" "$@"
+`
+
+const guardHook = (dir) => `#!/bin/sh
 # Written by box-runner.mjs: refuses a push to main or master on GitHub, then runs the repository's own hook.
 name=\${0##*/}
 if [ "$name" = pre-push ]; then
 	refs=$(cat; echo x) # the x keeps the last newline
-	url=$(printf %s "$2" | tr '[:upper:]' '[:lower:]')
+	url=$(printf %s "$2" | tr '[:upper:]' '[:lower:]' | tr -d '[]')
 	case $url in
 		file://*) host= ;;
 		*://*) host=\${url#*://}; host=\${host%%/*} ;;
@@ -470,64 +511,65 @@ if [ "$name" = pre-push ]; then
 	esac
 	case $host in */*) host= ;; esac # a local path with a colon
 	host=\${host##*@}
-	case \${host%%:*} in github.com | www.github.com | ssh.github.com)
+	host=\${host%%:*}
+	case \${host%.} in github.com | www.github.com | ssh.github.com)
 		case $refs in *' refs/heads/main '* | *' refs/heads/master '*)
 			echo 'Push refused: this box must not push to main or master on GitHub. Push another branch and open a pull request.' >&2
 			exit 1
 		esac
 	esac
 fi
-# The folder git would use without this one: the last core.hooksPath that is no guard, else hooks in the common git dir.
-dir=
-set -f
-IFS='
-'
-for d in $(git config --path --get-all core.hooksPath 2>/dev/null); do
-	[ -e "$d/${GUARD_MARK}" ] || dir=$d
-done
-[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir 2>/dev/null)/hooks
-if [ ! -x "$dir/$name" ] || [ -e "$dir/${GUARD_MARK}" ]; then
-	[ "$name" = push-to-checkout ] || exit 0
-	# That this hook exists turns off git's own update of the working tree (receive.denyCurrentBranch=updateInstead).
-	cd "$GIT_WORK_TREE" && git update-index -q --ignore-submodules --refresh &&
-		git diff-files --quiet --ignore-submodules -- &&
-		git diff-index --quiet --cached --ignore-submodules "$(git rev-parse -q --verify HEAD || git hash-object -t tree /dev/null)" -- &&
-		exec git read-tree -u -m "$1"
-	echo 'The working tree has changes' >&2
-	exit 1
+# Without our setting (the last one), git names the repository's own hook, and that hook's own git calls run as usual.
+n=$((\${GIT_CONFIG_COUNT:-0} - 1))
+eval "d=\\$GIT_CONFIG_VALUE_$n"
+if [ -e "$d/${GUARD_MARK}" ]; then
+	unset "GIT_CONFIG_KEY_$n" "GIT_CONFIG_VALUE_$n"
+	if [ "$n" = 0 ]; then unset GIT_CONFIG_COUNT; else export GIT_CONFIG_COUNT="$n"; fi
 fi
-[ "$name" = pre-push ] || exec "$dir/$name" "$@"
-printf %s "\${refs%x}" 2>/dev/null | "$dir/$name" "$@"
+hook=$(${NO_TRACE} git rev-parse --git-path "hooks/$name" 2>/dev/null)
+if [ ! -x "$hook" ] || [ -e "\${hook%/*}/${GUARD_MARK}" ]; then exit 0; fi
+export PATH=${shQuote(join(dir, 'bin'))}:"$PATH" # git put its own folder first; a push of this hook needs the guard too
+[ "$name" = pre-push ] || exec "$hook" "$@"
+printf %s "\${refs%x}" 2>/dev/null | "$hook" "$@"
 `
-let guardDir = null // null: no guard, git runs the repository's hooks itself
+let guardBin = null // the folder of our `git`; null: no guard
 
 async function installPushGuard() {
 	const { HOME } = harnessEnv()
-	const dir = join(HOME, '.fermi-git-hooks')
+	const dir = join(HOME, '.fermi-git')
 	try {
 		rmSync(dir, { recursive: true, force: true })
-		mkdirSync(dir, { recursive: true })
-		for (const name of GUARD_HOOKS) writeFileSync(join(dir, name), GUARD_SCRIPT, { mode: 0o755 })
-		writeFileSync(join(dir, GUARD_MARK), '')
-		guardDir = dir
-		// For a command that runs without the GIT_CONFIG_* of harnessEnv().
-		execFileSync('git', ['config', '--global', '--replace-all', 'core.hooksPath', dir], { env: { ...process.env, HOME }, stdio: 'pipe' })
+		for (const [folder, names, text] of [
+			['push', ['pre-push'], guardHook(dir)],
+			['push-ref', ['pre-push', 'reference-transaction'], guardHook(dir)],
+			['bin', ['git'], guardWrapper(dir)],
+		]) {
+			mkdirSync(join(dir, folder), { recursive: true })
+			writeFileSync(join(dir, folder, GUARD_MARK), '')
+			for (const name of names) writeFileSync(join(dir, folder, name), text, { mode: 0o755 })
+		}
+		guardBin = join(dir, 'bin')
+		// A login shell may reset PATH (/etc/profile on Debian). Only a system git gives way, not one a test put first.
+		const line = `case $(command -v git) in /usr/* | /bin/* | /opt/*) export PATH=${shQuote(guardBin)}:"$PATH" ;; esac # box-runner.mjs: push guard`
+		for (const name of ['.profile', '.bash_profile', '.bash_login']) {
+			const file = join(HOME, name)
+			const had = existsSync(file) ? readFileSync(file, 'utf8') : name === '.profile' ? '' : null
+			if (had !== null && !had.includes(line)) appendFileSync(file, `${had && !had.endsWith('\n') ? '\n' : ''}${line}\n`)
+		}
 	} catch (e) {
-		const note = `push guard ${guardDir ? 'only in the agent environment' : 'off'}: ${String(e.message ?? e).slice(0, 300)}`
+		const note = `push guard ${guardBin ? 'not in every login shell' : 'off'}: ${String(e.message ?? e).slice(0, 300)}`
 		log(note)
 		await api('/box/report', { note }).catch(() => {})
 	}
 }
 
+/** PATH for a process that runs the repository's code. The runner's own git calls keep process.env.PATH. */
+const guardedPath = () => (guardBin ? { PATH: `${guardBin}:${process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'}` } : {})
+
 /** Model routing, mirroring the cpa-env pattern: proxy routes pin every
  *  model tier so subagents cannot silently fall back to a billed account. */
 function harnessEnv() {
-	const env = { ...process.env, HOME: cfg.HOME ?? process.env.HOME ?? '/root' }
-	if (guardDir) {
-		// Beats a repository's own core.hooksPath (husky), which beats the global one.
-		const n = Number(env.GIT_CONFIG_COUNT) || 0
-		Object.assign(env, { GIT_CONFIG_COUNT: `${n + 1}`, [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: guardDir })
-	}
+	const env = { ...process.env, ...guardedPath(), HOME: cfg.HOME ?? process.env.HOME ?? '/root' }
 	// Heap guard (fermi-daemon#7): on 2026-10-06 the kernel OOM-killed `node`
 	// mid-task on t3.small boxes, systemd restarted the runner, and the agent
 	// idled until TTL. Capping V8's old space at ~75% of RAM turns that into an
@@ -1291,7 +1333,7 @@ function ensureRepoDiffArtifact(payload) {
 		const diff = execFileSync('git', ['diff', `origin/${base}...HEAD`, '--'], {
 			cwd: repoDir,
 			maxBuffer: 32 * 1024 * 1024,
-			env: harnessEnv(),
+			env: { ...harnessEnv(), PATH: process.env.PATH },
 		})
 		if (diff.length > 0) {
 			mkdirSync(join(WORKDIR, 'artifacts'), { recursive: true })
@@ -1339,7 +1381,7 @@ function localProofFailure(payload, timeout = 10 * 60_000) {
 			return null
 		}
 		try {
-			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout, stdio: 'pipe' })
+			execFileSync(argv[0], argv.slice(1), { cwd: WORKDIR, timeout, stdio: 'pipe', env: { ...process.env, ...guardedPath() } })
 			if ((contract.expect_exit ?? 0) !== 0) return `'${contract.cmd}' exited 0, contract expects ${contract.expect_exit}`
 		} catch (e) {
 			if ((contract.expect_exit ?? 0) === 0)
@@ -1660,6 +1702,7 @@ function saveGit(dir, deadline, args, { input = '', env = {}, capMs = Infinity, 
 					GIT_COMMITTER_EMAIL: 'box-runner@example.invalid',
 					GIT_SSH_COMMAND: 'ssh -oBatchMode=yes',
 					...base,
+					PATH: process.env.PATH,
 					GIT_TERMINAL_PROMPT: '0',
 					...env,
 				},
