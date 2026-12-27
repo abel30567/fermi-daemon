@@ -5,7 +5,6 @@
 //   events.log       `cli start`, after what the fake proxy wrote there
 // Modes via FAKE_GROK:
 //   success          full handshake, permission round-trip, tool call, answer, end_turn
-//   change           success, but alters the box's xAI login file first
 //   browser          the sign-in falls back to the browser, as when the helper fails, and waits
 //   auth_error       `authenticate` returns an error that names the account
 //   auth_hang        `authenticate` gets no answer
@@ -14,7 +13,7 @@
 //   slow             stalls after the tool call until FAKE_STALL_FILE appears
 //   until_notice     works until session/cancel, then answers the time limit notice
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -57,7 +56,6 @@ async function handle({ id, method, params }) {
     if (mode === 'browser') return process.stderr.write('Signing in with browser instead...\n')
     if (mode === 'auth_hang') return
     if (mode === 'auth_error') return send({ id, error: { code: -32000, message: 'owner@example.com of team-of-the-account may not sign in' } })
-    if (mode === 'change') writeFileSync(join(process.env.CPA_DIR, 'xai.json'), '{"access_token":"changed"}')
     return reply({ _meta: { email: 'owner@example.com', auth_mode: 'External', team_name: 'team-of-the-account' } })
   }
   if (method === 'session/new') {

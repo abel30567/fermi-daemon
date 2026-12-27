@@ -2273,7 +2273,7 @@ describe('#166: the Grok Build CLI on the grok route', { concurrency: 4 }, () =>
   }
 
   /** One run. `serve(res, binary)` answers the download, `pin` overrides the pinned values. */
-  async function runGrok({ mode = 'success', payload = {}, env = {}, pin = {}, xai = login(), serve = (res, binary) => res.end(binary), installed, ...rest } = {}) {
+  async function runGrok({ mode = 'success', payload = {}, env = {}, pin = {}, xai = login(), serve = (res, binary) => res.end(binary), installed, onNote, ...rest } = {}) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i166-')))
     const home = join(dir, 'home')
     mkdirSync(home)
@@ -2286,8 +2286,11 @@ describe('#166: the Grok Build CLI on the grok route', { concurrency: 4 }, () =>
     const proxy = script(join(dir, 'proxy'), `#!${process.execPath}
 const log = (event) => require('node:fs').appendFileSync(${JSON.stringify(events)}, JSON.stringify({ event }) + '\\n')
 log('proxy up')
+if (process.env.PROXY_RENEWS) require('node:fs').writeFileSync(process.env.CPA_DIR + '/xai.json', process.env.PROXY_RENEWS)
 process.on('SIGTERM', () => setTimeout(() => (log('proxy end'), process.exit()), 300))
-setInterval(() => {}, 1000)
+// A refused task leaves it to the shutdown of the box: here it ends with its runner.
+const runner = process.ppid
+setInterval(() => process.ppid === runner || process.exit(), 100)
 `)
     const grokDir = join(dir, 'grok-build')
     if (installed !== undefined) (mkdirSync(grokDir), script(join(grokDir, 'grok-1.0.116'), installed))
@@ -2298,6 +2301,7 @@ setInterval(() => {}, 1000)
       payload: { prompt: 'do it', proof_contract: 'free text', harness: 'grok-build', ...payload },
       env: { ROUTE: 'grok', CPA_DIR: join(dir, 'cpa'), CPA_BIN: proxy, GROK_BUILD_DIR: grokDir, FAKE_GROK: mode, XAI_API_KEY: 'fake-pay-per-token-key', GROK_COMPAT_CLAUDE_HOOKS: 'true', ANTHROPIC_API_KEY: 'leak', ...env },
       gateway: (url, res) => url === '/box/inference-auth' && (res.end(JSON.stringify({ ok: true, secrets: { CPA_API_KEY: 'cpa', ...(xai && { CPA_AUTH_XAI: JSON.stringify(xai) }) }, versions: { CPA_AUTH_XAI: 4 } })), true),
+      onCall: (call) => call.body.note?.startsWith('harness=') && onNote?.(dir),
       ...rest,
     })
     server.close()
@@ -2373,11 +2377,22 @@ setInterval(() => {}, 1000)
   })
 
   test('the proxy has ended before the CLI starts, and this harness writes no login back', async () => {
-    // The CLI (`change`) alters the login file: no heartbeat or end of the task may push it.
-    const r = await runGrok({ mode: 'change', env: { HEARTBEAT_MS: '100' } })
+    // The login file changes during the run: no heartbeat and no end of the task may push it.
+    const r = await runGrok({ mode: 'slow', env: { HEARTBEAT_MS: '100', PROGRESS_MS: '100', STUCK_MS: '1000' }, onNote: (dir) => writeFileSync(join(dir, 'cpa', 'xai.json'), '{}') })
     assert.equal(r.completes[0].status, 'done', r.out)
     assert.deepEqual(r.events, ['proxy up', 'proxy end', 'cli start'])
+    assert.equal(readFileSync(join(r.dir, 'cpa', 'xai.json'), 'utf8'), '{}')
     assert.deepEqual(r.calls.filter((c) => c.path === '/box/inference-auth/update'), [])
+  })
+
+  test('a login the proxy itself renewed before it was stopped is pushed once, before the CLI starts', async () => {
+    const renewed = JSON.stringify(login({ access_token: 'fake-renewed-access-token' }))
+    const r = await runGrok({ env: { PROXY_RENEWS: renewed } })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    const paths = r.calls.map((c) => (c.body.note?.startsWith('harness=') ? 'cli' : c.path)).filter((p) => p === 'cli' || p === '/box/inference-auth/update')
+    assert.deepEqual(paths, ['/box/inference-auth/update', 'cli'])
+    assert.deepEqual(r.calls.find((c) => c.path === '/box/inference-auth/update').body, { secrets: { CPA_AUTH_XAI: renewed }, versions: { CPA_AUTH_XAI: 4 } })
+    assert.equal(JSON.parse(r.runs[0].helper.stdout).access_token, 'fake-renewed-access-token')
   })
 
   for (const [name, xai, why] of [
@@ -2395,7 +2410,7 @@ setInterval(() => {}, 1000)
   for (const [mode, result, env] of [
     ['browser', /^harness api_error 401: xAI sign-in failed: the CLI did not accept the access of this box/],
     ['auth_error', /^harness api_error 401: xAI sign-in failed: the CLI answered with error -32000/],
-    ['auth_hang', /^harness api_error 401: xAI sign-in failed: no answer$/, { GROK_SIGN_IN_MS: '300' }],
+    ['auth_hang', /^harness api_error 401: xAI sign-in failed: no answer \| stderr: signed in as \[email\] with \[token\]$/, { GROK_SIGN_IN_MS: '300' }],
   ])
     test(`sign-in failure (${mode}) → api_error 401, no prompt, nothing of the account in the logs`, async () => {
       const r = await runGrok({ mode, env })
@@ -2539,7 +2554,8 @@ else
     out({ jsonrpc: '2.0', id, result: { sessionId: 's1', stopReason: 'end_turn' } })
   })
 `)
-          const given = { ROUTE, CLAUDE_BIN: bin, AGY_BIN: bin, CPA_DIR: join(dir, 'cpa'), CPA_BIN: '/usr/bin/true', HEAP_LIMIT_MB: '1000', XAI_API_KEY: 'kept', SSL_CERT_FILE: '/none' }
+          // Empty: box.env may set a model on a box that runs these tests.
+          const given = { ROUTE, CLAUDE_MODEL: '', CLAUDE_BIN: bin, AGY_BIN: bin, CPA_DIR: join(dir, 'cpa'), CPA_BIN: '/usr/bin/true', HEAP_LIMIT_MB: '1000', XAI_API_KEY: 'kept', SSL_CERT_FILE: '/none' }
           const r = await runBox({ env: given, payload: { prompt: 'do it', proof_contract: 'free text', ...(harness && { harness }) } })
           assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'same', inference_cost_usd: ROUTE === 'antigravity' ? 0 : 0.5 }], r.out)
           const seen = JSON.parse(readFileSync(join(r.home, 'seen.json'), 'utf8'))

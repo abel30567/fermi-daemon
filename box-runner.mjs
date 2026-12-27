@@ -13,7 +13,7 @@
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, chmodSync, createReadStream, createWriteStream } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync, chmodSync, createReadStream, createWriteStream, openSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
@@ -1109,7 +1109,7 @@ async function installGrokBuild() {
 					yield chunk
 				}
 			}
-			await pipeline(res.body, check, createWriteStream(part, { mode: 0o600 }))
+			await pipeline(res.body, check, createWriteStream(part, { fd: openSync(part, 'w', 0o600) }))
 		} catch (e) {
 			throw new Error(`download failed: ${e?.cause?.message ?? e?.message ?? e}`)
 		}

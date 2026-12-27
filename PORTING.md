@@ -187,6 +187,32 @@ tried. Any other answer is final. A report that arrived although its answer was 
 does no harm: the gateway updates only a claimed task, so the second one gets
 `409 not_found_or_not_claimed`, the first result stays, and the runner powers off.
 
+Grok Build CLI (issue #166): the runner declares `harness:grok-build` on every poll. A
+task on the `grok` route with `harness: "grok-build"` in its payload runs in the Grok
+Build CLI over ACP; without it, or with `"claude-code"`, nothing changes. Another value,
+or `grok-build` on another route, is refused with the reason.
+- Binary: version 1.0.116 for Linux x86_64, downloaded (218 MB) when the first such task
+  comes and run only if its sha256 is the pinned one. It goes to `GROK_BUILD_DIR` (default
+  `grok-build/` beside `CPA_DIR`, which the runner must be able to write). A failed
+  download, a wrong checksum or another CPU type fails the task; Claude Code does not run
+  instead.
+- Home: `GROK_HOME` is `~/.fermi-grok` (0700), written anew for each run. No updates, no
+  telemetry, nothing of Claude or Cursor from HOME. Folder trust is off, because else the
+  CLI does not read the rules files (`AGENTS.md`, `CLAUDE.md`) of a repository. It loads
+  those of its working directory at the start; for a `repo` task the prompt says to read
+  the ones of the clone.
+- Login: a helper gives the CLI the access of the box's xAI login, never the refresh
+  token. The on-box proxy is stopped first and no login is written back, so the access is
+  not renewed: a run longer than the access lasts fails with `harness api_error 401`.
+  `XAI_API_KEY` and all other `XAI_*` and `GROK_*` variables are removed.
+- Model and effort: the payload's `model`, else `grok-4.7` (`GROK_MODEL` is for Claude Code
+  on this route only). `effort` low, medium or high is accepted; the session must confirm it.
+- One note per task says what ran: `harness=grok-build version=... model=... effort=...`,
+  model and effort as the session reports them. The CLI takes another model than an unknown
+  one asked for, and the note shows it.
+- `GROK_SIGN_IN_MS` (default 60 s) bounds the sign-in. The time limit notice works as on
+  antigravity.
+
 Bake into the AMI:
 - Node 20+, git, the Claude Code CLI (plus `claude login` state or an
   inference-proxy route via `CPA_URL`/`CPA_TOKEN` in the environment)
@@ -197,7 +223,7 @@ Bake into the AMI:
 - a `fermi` system user (`useradd --system --no-create-home fermi`): the unit
   runs the runner as `fermi` with `NoNewPrivileges`, `PrivateTmp` and
   `ProtectSystem=strict`, writable only under `/var/fermi` (`work/` = WORKDIR,
-  `home/` = HOME, `cli-proxy-api/` = CPA_DIR). Install what the agent needs
+  `home/` = HOME, `cli-proxy-api/` = CPA_DIR, `grok-build/` = the Grok Build CLI). Install what the agent needs
   system-wide, not under `/root` (e.g. Playwright browsers via
   `PLAYWRIGHT_BROWSERS_PATH`); the agent cannot `sudo` or `apt install`.
 
