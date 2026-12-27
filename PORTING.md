@@ -217,8 +217,8 @@ folder cannot be written, the run goes on without the guard and a `push guard of
 says why. It is against accidents, not against intent. Not covered:
 
 - a push started by git itself, which puts its own folder first on `PATH`: from a hook of
-  another command (a `pre-commit` that runs a test suite), `rebase --exec`, a `!` alias or
-  `--recurse-submodules=on-demand`; a push from the repository's own `pre-push` is covered
+  another command (a `pre-commit` that runs a test suite), `rebase --exec` or a `!` alias; a
+  push from the repository's own `pre-push` and one into a submodule are covered
 - an alias for `push` (`alias.p=push`), an absolute path to git, a cleared `PATH`
 - `--no-verify` and `-c core.hooksPath=...`
 
