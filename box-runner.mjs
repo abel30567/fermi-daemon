@@ -11,7 +11,7 @@
 // FERMI_ALLOW_UNSANDBOXED (lib/run-policy.mjs).
 
 import { spawn, execFile, execSync, execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, renameSync, statSync, lstatSync, copyFileSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createVerifier, envelopeConfig } from './lib/task-envelope.mjs'
 import { runPolicy } from './lib/run-policy.mjs'
@@ -554,7 +554,7 @@ async function installPushGuard() {
 		for (const name of ['.profile', '.bash_profile', '.bash_login']) {
 			const file = join(HOME, name)
 			const had = existsSync(file) ? readFileSync(file, 'utf8') : name === '.profile' ? '' : null
-			if (had !== null && !had.includes(line)) appendFileSync(file, `${had && !had.endsWith('\n') ? '\n' : ''}${line}\n`)
+			if (had !== null && !had.includes(line)) writeFileSync(file, `${had && !had.endsWith('\n') ? '\n' : ''}${line}\n`, { flag: 'a' })
 		}
 	} catch (e) {
 		const note = `push guard ${guardBin ? 'not in every login shell' : 'off'}: ${String(e.message ?? e).slice(0, 300)}`
