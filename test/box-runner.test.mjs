@@ -2387,16 +2387,17 @@ describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
   })
 
   test('outside a push nothing is set and git gets the same arguments, stdin and exit code, with no extra git process', async () => {
-    const { dir, env, git, run } = await scratch()
+    const { dir, git, run, env: { HOME } } = await scratch()
     assert.equal(run(['config', 'core.hooksPath']).status, 1)
     assert.equal(git('rev-parse', '--git-path', 'hooks'), '.git/hooks')
-    assert.equal(existsSync(join(env.HOME, '.gitconfig')) && /hooksPath/i.test(readFileSync(join(env.HOME, '.gitconfig'), 'utf8')), false)
-    // A stand-in for the real git shows what the wrapper hands over.
+    assert.equal(existsSync(join(HOME, '.gitconfig')) && /hooksPath/i.test(readFileSync(join(HOME, '.gitconfig'), 'utf8')), false)
+    // A stand-in for the real git, first on the runner's PATH, shows what the wrapper hands over.
     const bin = join(dir, 'bin')
     script(join(bin, 'git'), `echo call >> '${dir}/calls'; for a; do printf '<%s>' "$a"; done; echo " $GIT_CONFIG_COUNT"; cat; exit 7`)
+    const { env } = await box('', { env: { PATH: `${bin}:${process.env.PATH}` } })
     const seen = (...args) => {
       rmSync(join(dir, 'calls'), { force: true })
-      const g = run(args, { env: { ...env, PATH: `${guard(env, 'bin')}:${bin}:${process.env.PATH}` }, input: 'in\n\n' })
+      const g = run(args, { env, input: 'in\n\n' })
       assert.equal(g.status, 7)
       return [g.out, readFileSync(join(dir, 'calls'), 'utf8').split('\n').length - 1]
     }
@@ -2452,7 +2453,7 @@ describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
     const { repo, env, git, run, dir, refused } = await scratch()
     writeFileSync(join(repo, '.git/hooks/pre-push'), '#!/bin/sh\nexit 1\n', { mode: 0o644 })
     git('push', '-q', 'github', 'HEAD:feat/a')
-    const second = (await box()).env
+    const second = (await box('', { env: { PATH: env.PATH } })).env // its runner finds the first guard before the real git
     symlinkSync(guard(env, 'push-ref'), join(dir, 'link'))
     for (const path of [guard(env, 'push'), join(dir, 'link'), guard(second, 'push-ref')]) {
       git('config', 'core.hooksPath', path)
@@ -2461,7 +2462,76 @@ describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
       git('push', '-q', 'github', 'HEAD:feat/a')
     }
     refused(MAIN, { env: { ...env, PATH: `${guard(second, 'bin')}:${env.PATH}` } })
-    assert.deepEqual(run(['status'], { cmd: guard(env, 'bin/git'), env: { ...env, PATH: guard(env, 'bin') } }), { status: 127, out: 'git: command not found\n' })
+    const alone = { env: { ...env, PATH: guard(env, 'bin') } }
+    assert.match(run(['--version'], alone).out, /^git version /)
+    refused(MAIN, { env: { ...alone.env, GIT_SSH_COMMAND: `PATH='${process.env.PATH}' ${env.GIT_SSH_COMMAND}` } })
+  })
+
+  // `command -v git` names the wrapper, so what a test suite builds from it leads back to the wrapper.
+  for (const [name, build, stub] of [
+    ['a stub that execs the git it captured', (f, git, log) => script(f, `echo x >> '${log}'; [ "$(wc -l < '${log}')" -lt 20 ] || exit 99; exec '${git}' "$@"`), true],
+    ['a stub that calls the git it captured', (f, git, log) => script(f, `echo x >> '${log}'; [ "$(wc -l < '${log}')" -lt 20 ] || exit 99; '${git}' "$@"`), true],
+    ['a symlink to the wrapper', (f, git) => (mkdirSync(dirname(f)), symlinkSync(git, f))],
+    ['a copy of the wrapper', (f, git) => script(f, readFileSync(git, 'utf8').replace(/^#!\/bin\/sh\n/, ''))],
+    ['a wrapper that runs the next git on PATH', (f) => script(f, `exec "$(bash -c 'type -aP git' | grep -vxF '${f}' | head -n 1)" "$@"`)],
+  ])
+    test(`${name}, first on PATH: git returns after one round, and a push to main is refused`, async () => {
+      const { dir, env, run, refused } = await scratch()
+      const bin = join(dir, 'front')
+      const log = join(dir, 'calls')
+      const captured = spawnSync('sh', ['-c', 'command -v git'], { env, encoding: 'utf8' }).stdout.trim()
+      assert.equal(captured, guard(env, 'bin/git'))
+      build(join(bin, 'git'), captured, log)
+      const front = { env: { ...env, PATH: `${bin}:${env.PATH}` }, timeout: 5000 }
+      const calls = () => (stub ? readFileSync(log, 'utf8').length / 2 : 1)
+      const g = run(['--version'], front)
+      assert.equal(g.status, 0, g.out)
+      assert.match(g.out, /^git version /)
+      assert.equal(calls(), 1)
+      if (stub) rmSync(log)
+      refused(MAIN, front)
+      assert.equal(calls(), 1)
+    })
+
+  test("git, an alias and the repository's hooks see the caller's environment", async () => {
+    const { dir, repo, env, run } = await scratch()
+    const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    // Every name the scripts use or used, names a shell cannot hold, an exported function and a BASH_ENV.
+    const names = ['a', 'c', 'd', 'git', 'n', 'push', 'skip', 'hooks', 'hook', 'name', 'refs', 'url', 'host', 'x.y', 'npm_config_//host/:k', 'x-y']
+    const extra = {
+      ...Object.fromEntries(names.map((n) => [n, `own ${n}\n`])),
+      'BASH_FUNC_f%%': '() {  echo f\n}',
+      BASH_ENV: script(join(dir, 'bash-env'), `echo ran >> '${dir}/bash-env.log'`),
+    }
+    const dump = join(dir, 'dump')
+    writeFileSync(dump, `#!${process.execPath}\nrequire('fs').writeFileSync('${dir}/seen.json', JSON.stringify(process.env))\n`, { mode: 0o755 })
+    // `_` to `OLDPWD`: what any shell sets.
+    const seen = (cmd, args, drop = []) => {
+      rmSync(join(dir, 'seen.json'), { force: true })
+      const g = run(args, { cmd, env: { ...env, ...extra } })
+      assert.equal(g.status, 0, g.out)
+      const e = JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8'))
+      for (const [k, v] of Object.entries(extra)) assert.equal(e[k], v, k)
+      return Object.fromEntries(Object.entries(e).filter(([k]) => !['_', 'SHLVL', 'PWD', 'OLDPWD', ...drop].includes(k)))
+    }
+    const alias = ['-c', `alias.e=!${dump}`, 'e']
+    assert.deepEqual(seen('git', alias), seen(real, alias))
+    for (const hook of ['pre-push', 'reference-transaction']) {
+      symlinkSync(dump, join(repo, '.git/hooks', hook))
+      // For a push started by the repository's hook the guard comes before the folder that git puts first.
+      assert.deepEqual(seen('git', ['push', '-q', 'local', `HEAD:${hook}-1`], ['PATH']), seen(real, ['push', '-q', 'local', `HEAD:${hook}-2`], ['PATH']))
+      rmSync(join(repo, '.git/hooks', hook))
+    }
+    assert.equal(existsSync(join(dir, 'bash-env.log')), false)
+  })
+
+  test('without a git on PATH the run goes on without the guard and a note says why', async () => {
+    const PATH = tmp()
+    const r = await box('', { env: { PATH } })
+    assert.equal(r.completes[0]?.status, 'done', r.out)
+    assert.equal(r.notes.filter((n) => n === 'push guard off: no git on PATH').length, 1, r.out)
+    assert.equal(r.env.PATH, PATH)
+    assert.equal(existsSync(join(r.home, '.fermi-git')), false)
   })
 
   const routes = [{}, { ROUTE: 'codex', CPA_DIR: join(tmp(), 'cpa'), CPA_BIN: '/usr/bin/true' }, { ROUTE: 'grok', CPA_DIR: join(tmp(), 'cpa'), CPA_BIN: '/usr/bin/true' }, { ROUTE: 'antigravity' }]

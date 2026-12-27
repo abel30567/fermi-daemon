@@ -503,55 +503,50 @@ function memSummary() {
 // suite's push that reaches the real repository), not against intent. A `git` first on PATH
 // hands every command to the real git; only a push gets our hooks folder, for that one call,
 // so tools that install or list hooks see the repository's own.
-const GUARD_MARK = '.fermi-push-guard' // tells our folders (also another runner's) from others: no endless loop
+const GUARD_MARK = '.fermi-push-guard' // tells our folders (also another runner's) from others
 const NO_TRACE = 'GIT_TRACE=0 GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0' // our own git calls stay out of a caller's trace
 const shQuote = (s) => `'${s.replaceAll("'", `'\\''`)}'`
 
-const guardWrapper = (dir) => `#!/bin/sh
-# Written by box-runner.mjs: runs the real git, and a push with the hooks of the push guard.
-n=0 skip= push=
-for a; do
-	n=$((n + 1))
-	if [ "$skip" ]; then skip=; continue; fi
-	case $a in
-		-C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix | --shallow-file) skip=1 ;;
-		-*) ;;
-		push) push=1; break ;;
-		*) break ;;
-	esac
-done
-git=
-set -f
-IFS=:
-for d in $PATH; do
-	d=\${d:-.}
-	if [ -x "$d/git" ] && [ ! -d "$d/git" ] && [ ! -e "$d/${GUARD_MARK}" ]; then git=$d/git; break; fi
-done
-unset IFS
-[ "$git" ] || { echo 'git: command not found' >&2; exit 127; }
-c=\${GIT_CONFIG_COUNT:-0}
-case $c in *[!0-9]*) push= ;; esac # git itself reports it
-[ "$push" ] || exec "$git" "$@"
-# The repository's own reference-transaction, asked with git's options before \`push\`.
-own_hook() {
-	for a; do
+// Both scripts: git, its hooks and its aliases must see the caller's environment. So they set no
+// variable outside a subshell, and they are bash: dash drops names such as `x.y`. With -p, bash
+// runs no BASH_ENV and hands exported functions on without importing them.
+const guardWrapper = (dir, git) => `#!/bin/bash -p
+# Written by box-runner.mjs: runs the real git, and a push with the hooks of the push guard. It sets no variable of its own.
+# Prints how many arguments there are from \`push\` on; fails for any other command.
+from_push() {
+	while [ $# -gt 0 ]; do
+		case $1 in
+			-C | -c | --git-dir | --work-tree | --namespace | --config-env | --attr-source | --super-prefix | --shallow-file) shift $(($# > 1)) ;;
+			-*) ;;
+			push) echo $#; return 0 ;;
+			*) return 1 ;;
+		esac
 		shift
-		[ $((n -= 1)) -le 0 ] || set -- "$@" "$a"
 	done
-	${NO_TRACE} "$git" "$@" rev-parse --path-format=absolute --git-path hooks/reference-transaction </dev/null 2>/dev/null
+	return 1
 }
-hooks=${shQuote(join(dir, 'push'))}
+case \${GIT_CONFIG_COUNT:-0} in *[!0-9]*) exec ${shQuote(git)} "$@" ;; esac # git itself reports it
+from_push "$@" >/dev/null || exec ${shQuote(git)} "$@"
+# The repository's own reference-transaction, asked with git's options before \`push\`; $1: what from_push printed.
+own_hook() {
+	${NO_TRACE} ${shQuote(git)} "\${@:2:$# - 1 - $1}" rev-parse --path-format=absolute --git-path hooks/reference-transaction </dev/null 2>/dev/null
+}
 # It runs for every ref of a push, so ours is there only if the repository has one.
-[ ! -x "$(own_hook "$@")" ] || hooks=${shQuote(join(dir, 'push-ref'))}
-export GIT_CONFIG_COUNT=$((c + 1)) "GIT_CONFIG_KEY_$c=core.hooksPath" "GIT_CONFIG_VALUE_$c=$hooks"
-exec "$git" "$@"
+if [ -x "$(own_hook "$(from_push "$@")" "$@")" ]; then
+	export "GIT_CONFIG_VALUE_\${GIT_CONFIG_COUNT:-0}="${shQuote(join(dir, 'push-ref'))}
+else
+	export "GIT_CONFIG_VALUE_\${GIT_CONFIG_COUNT:-0}="${shQuote(join(dir, 'push'))}
+fi
+export "GIT_CONFIG_KEY_\${GIT_CONFIG_COUNT:-0}=core.hooksPath"
+export GIT_CONFIG_COUNT=$((\${GIT_CONFIG_COUNT:-0} + 1))
+exec ${shQuote(git)} "$@"
 `
 
-const guardHook = (dir) => `#!/bin/sh
+const guardHook = (dir) => `#!/bin/bash -p
 # Written by box-runner.mjs: refuses a push to main or master on GitHub, then runs the repository's own hook.
-name=\${0##*/}
-if [ "$name" = pre-push ]; then
-	refs=$(cat; echo x) # the x keeps the last newline
+# It sets no variable of its own outside a subshell.
+check() ( # $1: the refs, $2: the URL
+	PATH=$PATH:/usr/bin:/bin
 	url=$(printf %s "$2" | tr '[:upper:]' '[:lower:]' | tr -d '[]')
 	case $url in
 		file://*) host= ;;
@@ -563,36 +558,57 @@ if [ "$name" = pre-push ]; then
 	host=\${host##*@}
 	host=\${host%%:*}
 	case \${host%.} in github.com | www.github.com | ssh.github.com)
-		case $refs in *' refs/heads/main '* | *' refs/heads/master '*)
+		case $1 in *' refs/heads/main '* | *' refs/heads/master '*)
 			echo 'Push refused: this box must not push to main or master on GitHub. Push another branch and open a pull request.' >&2
 			exit 1
 		esac
 	esac
+)
+if [ "\${0##*/}" = pre-push ]; then
+	set -- "$(PATH=$PATH:/usr/bin:/bin; cat; echo x)" "$@" # the x keeps the last newline
+	check "$1" "$3" || exit 1
+else
+	set -- '' "$@"
 fi
 # Without our setting (the last one), git names the repository's own hook, and that hook's own git calls run as usual.
-n=$((\${GIT_CONFIG_COUNT:-0} - 1))
-eval "d=\\$GIT_CONFIG_VALUE_$n"
-if [ -e "$d/${GUARD_MARK}" ]; then
-	unset "GIT_CONFIG_KEY_$n" "GIT_CONFIG_VALUE_$n"
-	if [ "$n" = 0 ]; then unset GIT_CONFIG_COUNT; else export GIT_CONFIG_COUNT="$n"; fi
-fi
-hook=$(${NO_TRACE} git rev-parse --git-path "hooks/$name" </dev/null 2>/dev/null)
-if [ ! -x "$hook" ] || [ -e "\${hook%/*}/${GUARD_MARK}" ]; then exit 0; fi
+drop() { # $1: the number of the last setting, $2: the name of its value
+	[ -e "\${!2}/${GUARD_MARK}" ] || return 0
+	unset "GIT_CONFIG_KEY_$1" "$2"
+	if [ "$1" = 0 ]; then unset GIT_CONFIG_COUNT; else export GIT_CONFIG_COUNT="$1"; fi
+}
+[ "\${GIT_CONFIG_COUNT:-0}" = 0 ] || drop $((GIT_CONFIG_COUNT - 1)) "GIT_CONFIG_VALUE_$((GIT_CONFIG_COUNT - 1))"
+set -- "$(${NO_TRACE} git rev-parse --git-path "hooks/\${0##*/}" </dev/null 2>/dev/null)" "$@"
+# From here $1 is that hook, $2 the refs, and git's arguments follow.
+if [ ! -x "$1" ] || [ -e "\${1%/*}/${GUARD_MARK}" ]; then exit 0; fi
 export PATH=${shQuote(join(dir, 'bin'))}:"$PATH" # git put its own folder first; a push of this hook needs the guard too
-[ "$name" = pre-push ] || exec "$hook" "$@"
-printf %s "\${refs%x}" 2>/dev/null | "$hook" "$@"
+[ "\${0##*/}" = pre-push ] || exec "$1" "\${@:3}"
+printf %s "\${2%x}" 2>/dev/null | "$1" "\${@:3}"
 `
 let guardBin = null // the folder of our `git`; null: no guard
+
+/** The git the wrapper starts: the first on PATH that is not a guard's own (also another runner's, or a link to one). */
+function realGit() {
+	for (const dir of (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin').split(':').filter((d) => d.startsWith('/'))) {
+		const file = join(dir, 'git')
+		try {
+			const s = statSync(file)
+			if (s.isFile() && s.mode & 0o111 && !existsSync(join(realpathSync(file), '..', GUARD_MARK))) return file
+		} catch {} // not there: the next folder
+	}
+	throw new Error('no git on PATH')
+}
 
 async function installPushGuard() {
 	const { HOME } = harnessEnv()
 	const dir = join(HOME, '.fermi-git')
 	try {
 		rmSync(dir, { recursive: true, force: true })
+		const git = realGit()
+		if (!existsSync('/bin/bash')) throw new Error('no /bin/bash')
 		for (const [folder, names, text] of [
 			['push', ['pre-push'], guardHook(dir)],
 			['push-ref', ['pre-push', 'reference-transaction'], guardHook(dir)],
-			['bin', ['git'], guardWrapper(dir)],
+			['bin', ['git'], guardWrapper(dir, git)],
 		]) {
 			mkdirSync(join(dir, folder), { recursive: true })
 			writeFileSync(join(dir, folder, GUARD_MARK), '')
