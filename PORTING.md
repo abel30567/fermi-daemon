@@ -202,14 +202,17 @@ or `grok-build` on another route, is refused with the reason.
   those of its working directory at the start; for a `repo` task the prompt says to read
   the ones of the clone.
 - Login: a helper gives the CLI the access of the box's xAI login, never the refresh
-  token. The on-box proxy is stopped first and no login is written back, so the access is
-  not renewed: a run longer than the access lasts fails with `harness api_error 401`.
+  token. The on-box proxy is stopped first, so the access is not renewed: a run longer than
+  the access lasts fails with `harness api_error 401`. A login the proxy had renewed until
+  then is written back, on each heartbeat and at the end of the task until that succeeds
+  once; nothing that changes later is.
   `XAI_API_KEY` and all other `XAI_*` and `GROK_*` variables are removed.
 - Model and effort: the payload's `model`, else `grok-4.7` (`GROK_MODEL` is for Claude Code
-  on this route only). `effort` low, medium or high is accepted; the session must confirm it.
+  on this route only). `effort` low, medium or high is accepted. The session must
+  confirm both: the CLI takes another model than an unknown one asked for, and the task then
+  fails with the reason.
 - One note per task says what ran: `harness=grok-build version=... model=... effort=...`,
-  model and effort as the session reports them. The CLI takes another model than an unknown
-  one asked for, and the note shows it.
+  model and effort as the session reports them.
 - `GROK_SIGN_IN_MS` (default 60 s) bounds the sign-in. The time limit notice works as on
   antigravity.
 

@@ -2273,7 +2273,7 @@ describe('#166: the Grok Build CLI on the grok route', { concurrency: 4 }, () =>
   }
 
   /** One run. `serve(res, binary)` answers the download, `pin` overrides the pinned values. */
-  async function runGrok({ mode = 'success', payload = {}, env = {}, pin = {}, xai = login(), serve = (res, binary) => res.end(binary), installed, onNote, ...rest } = {}) {
+  async function runGrok({ mode = 'success', payload = {}, env = {}, pin = {}, xai = login(), serve = (res, binary) => res.end(binary), installed, onNote, onUpdate, ...rest } = {}) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i166-')))
     const home = join(dir, 'home')
     mkdirSync(home)
@@ -2287,7 +2287,11 @@ describe('#166: the Grok Build CLI on the grok route', { concurrency: 4 }, () =>
 const log = (event) => require('node:fs').appendFileSync(${JSON.stringify(events)}, JSON.stringify({ event }) + '\\n')
 log('proxy up')
 if (process.env.PROXY_RENEWS) require('node:fs').writeFileSync(process.env.CPA_DIR + '/xai.json', process.env.PROXY_RENEWS)
-process.on('SIGTERM', () => setTimeout(() => (log('proxy end'), process.exit()), 300))
+process.on('SIGTERM', () => setTimeout(() => {
+  if (process.env.PROXY_RENEWS_LAST) require('node:fs').writeFileSync(process.env.CPA_DIR + '/xai.json', process.env.PROXY_RENEWS_LAST)
+  log('proxy end')
+  process.exit()
+}, 300))
 // A refused task leaves it to the shutdown of the box: here it ends with its runner.
 const runner = process.ppid
 setInterval(() => process.ppid === runner || process.exit(), 100)
@@ -2300,7 +2304,7 @@ setInterval(() => process.ppid === runner || process.exit(), 100)
       runner,
       payload: { prompt: 'do it', proof_contract: 'free text', harness: 'grok-build', ...payload },
       env: { ROUTE: 'grok', CPA_DIR: join(dir, 'cpa'), CPA_BIN: proxy, GROK_BUILD_DIR: grokDir, FAKE_GROK: mode, XAI_API_KEY: 'fake-pay-per-token-key', GROK_COMPAT_CLAUDE_HOOKS: 'true', ANTHROPIC_API_KEY: 'leak', ...env },
-      gateway: (url, res) => url === '/box/inference-auth' && (res.end(JSON.stringify({ ok: true, secrets: { CPA_API_KEY: 'cpa', ...(xai && { CPA_AUTH_XAI: JSON.stringify(xai) }) }, versions: { CPA_AUTH_XAI: 4 } })), true),
+      gateway: (url, res) => (url === '/box/inference-auth/update' && onUpdate?.(res)) || url === '/box/inference-auth' && (res.end(JSON.stringify({ ok: true, secrets: { CPA_API_KEY: 'cpa', ...(xai && { CPA_AUTH_XAI: JSON.stringify(xai) }) }, versions: { CPA_AUTH_XAI: 4 } })), true),
       onCall: (call) => call.body.note?.startsWith('harness=') && onNote?.(dir),
       ...rest,
     })
@@ -2395,6 +2399,33 @@ setInterval(() => process.ppid === runner || process.exit(), 100)
     assert.equal(JSON.parse(r.runs[0].helper.stdout).access_token, 'fake-renewed-access-token')
   })
 
+  // Each entry answers one push; the ones after them succeed.
+  const pushes = async (answers, o) => {
+    const renewed = JSON.stringify(login({ access_token: 'fake-renewed-access-token', refresh_token: 'fake-renewed-refresh-token' }))
+    const r = await runGrok({ ...o, env: { PROXY_RENEWS_LAST: renewed, ...o?.env }, onUpdate: (res) => answers.length > 0 && (answers.shift()(res), true) })
+    assert.equal(r.completes[0].status, 'done', r.out)
+    const sent = r.calls.filter((c) => c.path === '/box/inference-auth/update').map((c) => c.body)
+    for (const body of sent) assert.deepEqual(body, { secrets: { CPA_AUTH_XAI: renewed }, versions: { CPA_AUTH_XAI: 4 } })
+    for (const s of ['fake-renewed-access-token', 'fake-renewed-refresh-token']) assert.equal(r.out.includes(s), false, s)
+    return sent.length
+  }
+  const oops = (res) => ((res.statusCode = 500), res.end('oops'))
+  const oopsJson = (res) => ((res.statusCode = 500), res.end('{"error":"internal"}'))
+  // A run with heartbeats, in which the login file changes after the CLI has started.
+  const beating = { mode: 'slow', env: { HEARTBEAT_MS: '100', PROGRESS_MS: '100', STUCK_MS: '1500' }, onNote: (dir) => writeFileSync(join(dir, 'cpa', 'xai.json'), '{}') }
+
+  test('a failed push of the renewed login is retried on the heartbeat until it succeeds once, with that login only', async () => {
+    assert.equal(await pushes([oops, (res) => res.destroy(), oopsJson], beating), 4)
+  })
+
+  test('a failed push of the renewed login is retried at the end of the task', async () => {
+    assert.equal(await pushes([oops, oops, oopsJson]), 4)
+  })
+
+  test('a version conflict ends the retries: the secret has changed since', async () => {
+    assert.equal(await pushes([(res) => res.end('{"ok":false,"error":"version_conflict","current_version":5}')], beating), 1)
+  })
+
   for (const [name, xai, why] of [
     ['has ended', login({ expired: '2026-01-01T00:00:00Z' }), 'the xAI access of this box has ended'],
     ['has no known end', login({ expired: undefined }), 'the xAI login of this box does not say when its access ends'],
@@ -2428,6 +2459,32 @@ setInterval(() => process.ppid === runner || process.exit(), 100)
       const r = await runGrok({ mode })
       assertFailed(r, result)
       assertNoSecret(r)
+    })
+
+  for (const [mode, stderr] of [
+    ['token_split', 'request failed: bearer [token] of [email]'],
+    ['token_cut', 'request failed: bearer [cut]'],
+  ])
+    test(`stderr with a secret in parts (${mode}) → none of it in the exit reason, the log and the artifact`, async () => {
+      const r = await runGrok({ mode })
+      assertFailed(r, /^harness api_error 500: boom/)
+      const artifact = r.calls.find((c) => c.artifact === 'harness-stderr.txt')
+      for (const text of [r.completes[0].result, r.out, String(artifact.body)]) {
+        assert.ok(text.includes(stderr), text)
+        assert.equal(/fake-xai-acc|ess-token|owner@|ple\.com/.test(text), false, text)
+      }
+      assertNoSecret(r)
+    })
+
+  for (const [payload, env, reason] of [
+    [{ model: 'no-such-model' }, {}, 'model no-such-model not applied: the session reports model grok-4.7'],
+    [{}, { FAKE_GROK_MODEL: 'grok-4.6' }, 'model grok-4.7 not applied: the session reports model grok-4.6'],
+  ])
+    test(`${reason} → failed with that cause, no prompt, no note`, async () => {
+      const r = await runGrok({ mode: 'model_ignored', payload, env: { FAKE_GROK_MODEL: 'grok-4.7', ...env } })
+      assertFailed(r, new RegExp(`^harness unknown_error: ${reason}`))
+      assert.equal(prompts(r).length, 0)
+      assert.deepEqual(harnessNotes(r), [])
     })
 
   test('an effort the session does not confirm → failed with the cause, no prompt, no note', async () => {

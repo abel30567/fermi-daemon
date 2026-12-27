@@ -325,7 +325,7 @@ const AGY_BIN = cfg.AGY_BIN ?? cfg.AGY_ACP_BIN ?? '/opt/fermi/antigravity/antigr
 const agyHome = () => join(cfg.HOME ?? process.env.HOME ?? '/root', '.fermi-agy')
 const agyTokenPath = () => join(agyHome(), 'antigravity-acp', 'antigravity-oauth-token')
 const agyLegacyTokenPath = () => join(agyHome(), 'antigravity-acp', 'acp_token.json')
-const inference = { claudeToken: null, cpaKey: null, cpaProc: null, seeded: {}, versions: {}, githubToken: null }
+const inference = { claudeToken: null, cpaKey: null, cpaProc: null, renewed: null, seeded: {}, versions: {}, githubToken: null }
 
 async function bootstrapInference() {
 	const res = await api('/box/inference-auth', {}, 2)
@@ -394,10 +394,20 @@ async function bootstrapInference() {
 	await new Promise((r) => setTimeout(r, 3000))
 }
 
+/** The logins in the proxy's directory, by secret name. */
+function readProxyLogins() {
+	const logins = {}
+	for (const [secretName, file] of Object.entries(CPA_AUTH_FILES)) {
+		const path = join(CPA_DIR, file)
+		if (existsSync(path)) logins[secretName] = readFileSync(path, 'utf8')
+	}
+	return logins
+}
+
 /** Push rotated OAuth bundles back to Fermi secrets (CAS-versioned) so the next
  *  box gets fresh credentials. Applies to CLIProxyAPI routes and antigravity. */
-async function writebackInferenceAuth() {
-	if (ROUTE === 'claude' || grokBuild) return
+async function writebackInferenceAuth(retries = 0) {
+	if (ROUTE === 'claude') return
 	const secrets = {}
 	if (ROUTE === 'antigravity') {
 		const path = existsSync(agyTokenPath()) ? agyTokenPath() : agyLegacyTokenPath()
@@ -406,10 +416,7 @@ async function writebackInferenceAuth() {
 			if (current !== inference.seeded.AGY_ACP_TOKEN) secrets.AGY_ACP_TOKEN = current
 		}
 	} else {
-		for (const [secretName, file] of Object.entries(CPA_AUTH_FILES)) {
-			const path = join(CPA_DIR, file)
-			if (!existsSync(path)) continue
-			const current = readFileSync(path, 'utf8')
+		for (const [secretName, current] of Object.entries(inference.renewed ?? readProxyLogins())) {
 			if (current !== inference.seeded[secretName]) secrets[secretName] = current
 		}
 	}
@@ -417,13 +424,16 @@ async function writebackInferenceAuth() {
 		const version = inference.versions[name]
 		const body = { secrets: { [name]: value }, ...(Number.isSafeInteger(version) ? { versions: { [name]: version } } : {}) }
 		try {
-			const res = await api('/box/inference-auth/update', body)
+			const res = await api('/box/inference-auth/update', body, retries)
 			if (res?.ok) {
 				inference.seeded[name] = value
 				if (Number.isSafeInteger(res.versions?.[name])) inference.versions[name] = res.versions[name]
 			} else {
 				log(`auth writeback rejected for ${name}:`, res?.error ?? 'unknown')
 				if (Number.isSafeInteger(res?.current_version)) inference.versions[name] = res.current_version
+				// Once the proxy is stopped nothing newer follows, so only a version conflict
+				// (the secret has changed since, maybe by this push) ends the retries.
+				else if (inference.renewed) continue
 				inference.seeded[name] = value
 			}
 		} catch (e) {
@@ -433,7 +443,8 @@ async function writebackInferenceAuth() {
 }
 
 /** End the on-box proxy, so that nothing on this box can renew the login any more. What the
- *  proxy renewed before that is pushed once: the login it replaced no longer works. */
+ *  proxy renewed before that is still pushed, by the heartbeat and the end of the task too if
+ *  need be: the login it replaced no longer works. Later changes of the files are not. */
 async function stopProxy() {
 	const proc = inference.cpaProc
 	if (!proc) return
@@ -445,6 +456,7 @@ async function stopProxy() {
 		clearTimeout(hard)
 	}
 	inference.cpaProc = null
+	inference.renewed = readProxyLogins()
 	await writebackInferenceAuth()
 }
 
@@ -659,7 +671,8 @@ const ACP_ASYNC_SETTLE_MS = Number(cfg.ACP_ASYNC_SETTLE_MS ?? 3_000)
 //   signInNeeded      (output, prompted) → the result text if the CLI wants an interactive sign-in
 //   asyncTool         titles of the tool calls that can outlive the turn
 //   configure         ({ session, setOption }) sets or checks the session's options before the prompt
-//   errorDetail, errorStatus, scrub   how an error and the stderr are reported
+//   errorDetail, errorStatus          how an error is reported
+//   scrub             takes secrets out of the stderr, which is then passed on by whole lines
 function runAcp(prompt, spec) {
 	return new Promise((resolvePromise) => {
 		const env = harnessEnv()
@@ -673,6 +686,7 @@ function runAcp(prompt, spec) {
 		const proc = child
 		proc.stdin.on('error', () => {})
 		let err = ''
+		let errLine = '' // with spec.scrub: the stderr after its last newline, not scrubbed yet
 		let buf = ''
 		let assistantText = ''
 		let turns = 0
@@ -720,9 +734,13 @@ function runAcp(prompt, spec) {
 			}
 		}
 
+		// The last word of an unfinished line can be a part of a secret, which no scrub finds.
+		const unfinishedErr = () => spec.scrub(errLine).replace(/\S+$/, '[cut]')
+
 		const finish = (payload) => {
 			if (settled) return
 			settled = true
+			if (spec.scrub) payload.err = spec.scrub(payload.err + unfinishedErr())
 			clearInterval(reporter)
 			if (asyncDoneTimer) clearTimeout(asyncDoneTimer)
 			if (asyncIdleTimer) clearTimeout(asyncIdleTimer)
@@ -890,11 +908,19 @@ function runAcp(prompt, spec) {
 		})
 
 		proc.stderr.on('data', (d) => {
-			const text = spec.scrub ? spec.scrub(String(d)) : d
+			let text = d
+			if (spec.scrub) {
+				errLine += d
+				const end = errLine.lastIndexOf('\n') + 1
+				text = spec.scrub(errLine.slice(0, end))
+				errLine = errLine.slice(end)
+				if (errLine.length > MAX_ERR_BYTES) errLine = appendCapped('', spec.scrub(errLine))
+			}
 			err = appendCapped(err, text)
 			process.stderr.write(text)
 			checkSignIn(String(d))
 		})
+		if (spec.scrub) proc.stderr.on('end', () => process.stderr.write(unfinishedErr()))
 		proc.on('error', (e) => finish({ code: 127, resultEvent: null, err: String(e) }))
 		proc.on('close', (code) => {
 			if (!settled) finish({ code: code ?? 1, resultEvent: null, err })
@@ -1217,11 +1243,12 @@ function runGrokBuild(prompt) {
 		return failed(null, `grok --version failed: ${String(e?.stderr ?? '').trim() || e?.message}`)
 	}
 	if (version !== GROK_BUILD.version) return failed(null, `grok --version says ${version ?? 'nothing'}, not ${GROK_BUILD.version}`)
-	const scrub = (s) => s.replaceAll(access, '[token]').replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '[email]')
+	const scrub = (s) => s.replaceAll(access, '[token]').replace(/[\w.+-]{1,64}@[\w-]+(\.[\w-]+)+/g, '[email]')
+	const model = missionModel ?? GROK_BUILD_MODEL
 	return runAcp(prompt, {
 		name: 'grok-build',
 		bin: grokBin(),
-		args: ['agent', '-m', missionModel ?? GROK_BUILD_MODEL, ...(missionEffort ? ['--reasoning-effort', missionEffort] : []), '--always-approve', 'stdio'],
+		args: ['agent', '-m', model, ...(missionEffort ? ['--reasoning-effort', missionEffort] : []), '--always-approve', 'stdio'],
 		methodId: 'grok.com',
 		signInMs: GROK_SIGN_IN_MS,
 		// The error can name the account, so only its status or code is reported.
@@ -1237,11 +1264,13 @@ function runGrokBuild(prompt) {
 		scrub,
 		configure: async ({ session }) => {
 			const current = (id) => (Array.isArray(session.configOptions) ? session.configOptions : []).find((o) => o?.id === id)?.currentValue
+			// The CLI takes another model than an unknown one asked for, without an error.
+			if (current('model') !== model) throw new Error(`model ${model} not applied: the session reports model ${current('model') ?? 'unknown'}`)
 			const effort = current('reasoning_effort')
 			if (missionEffort && effort !== missionEffort) throw new Error(`effort ${missionEffort} not applied: the session reports reasoning_effort ${effort ?? 'unknown'}`)
 			if (grokReported) return
 			grokReported = true
-			const note = `harness=grok-build version=${version} model=${current('model') ?? 'unknown'} effort=${effort ?? 'unknown'}`
+			const note = `harness=grok-build version=${version} model=${model} effort=${effort ?? 'unknown'}`
 			log(note)
 			await api('/box/report', { note }).catch(() => {})
 		},
@@ -2603,7 +2632,7 @@ async function main() {
 					inference_cost_usd: 0,
 				})
 			}
-			await writebackInferenceAuth()
+			await writebackInferenceAuth(inference.renewed ? 2 : 0)
 			log(`task ${poll.task.id} ${status}`)
 			// One agent, one box: after the main task resolves, we are done.
 			powerOff()
