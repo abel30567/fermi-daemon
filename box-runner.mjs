@@ -165,6 +165,7 @@ const word = (v, re = /^[A-Za-z0-9_-]{1,40}$/) => (typeof v === 'string' && re.t
 
 let state = null // this process's record, null until initRunnerState
 let previousRunner = false // an earlier runner process left files in WORKDIR
+let lastEnd = null // how that runner ended: { startUp, reason }, null if unknown
 
 function saveState(patch) {
 	if (!state) return
@@ -259,7 +260,9 @@ function initRunnerState() {
 		const prev = readState()
 		// Reasons a runner could not deliver (it died before the gateway answered) are passed on.
 		const carried = (Array.isArray(prev.unreported) ? prev.unreported : []).filter((r) => typeof r === 'string' && /^path=[\w=;:,. -]{1,400}$/.test(r))
-		unreported = capReasons([...carried, describeEnd(prev)])
+		const reason = describeEnd(prev)
+		if (prev.phase) lastEnd = { startUp: prev.phase === 'start', reason }
+		unreported = capReasons([...carried, reason])
 	}
 	state = { boot: bootId(), startedAt: Date.now(), phase: 'start', ...memSample(), end: null, unreported }
 	saveState()
@@ -310,6 +313,53 @@ for (const sig of ['unhandledRejection', 'uncaughtException']) {
 	})
 }
 
+// ---- Start-up outlasts a short gateway outage (#172) -----------------------------
+// The calls before the first poll are repeated until STARTUP_RETRY_MS after the first one,
+// all together. Not sendUntilAnswered: its deadline belongs to the final report, its pauses
+// are not random, and it takes a 403 in plain text for an outage.
+const STARTUP_RETRY_MS = Number(cfg.STARTUP_RETRY_MS ?? 2 * 60_000)
+const STARTUP_PAUSE_MS = Number(cfg.STARTUP_PAUSE_MS ?? 2000) // the first pause is at most this long; the ceiling doubles
+const STARTUP_MAX_PAUSE_MS = Number(cfg.STARTUP_MAX_PAUSE_MS ?? 20_000)
+const STARTUP_MIN_PAUSE_MS = STARTUP_PAUSE_MS / 10
+let startUntil = null
+
+/** A random time from `min` to `max`, so that boxes started together do not call in step. */
+function jitter(min, max, random = Math.random) {
+	return min + random() * (max - min)
+}
+
+/** Repeat a start-up call while the gateway is away: 5xx, no answer, or a page instead of
+ *  JSON. → its answer. Throws at once on a 4xx, and when the time is up. */
+async function startupCall(path) {
+	startUntil ??= Date.now() + STARTUP_RETRY_MS
+	const left = () => startUntil - Date.now()
+	for (let ceiling = STARTUP_PAUSE_MS; ; ceiling = Math.min(ceiling * 2, STARTUP_MAX_PAUSE_MS)) {
+		let why
+		let refused = false
+		try {
+			const res = await fetch(`${FERMI_URL}${path}`, {
+				method: 'POST',
+				headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+				body: '{}',
+				signal: AbortSignal.timeout(Math.floor(Math.min(API_TIMEOUT_MS, Math.max(REASON_TIMEOUT_MS, left())))),
+			})
+			why = `http ${res.status}`
+			refused = res.status >= 400 && res.status < 500
+			const text = await res.text()
+			if (res.ok) return text ? JSON.parse(text) : {}
+			why += `: ${text.slice(0, 160)}`
+		} catch (e) {
+			why = [why, String(e?.name ?? e), e?.cause?.code].filter(Boolean).join(' ')
+		}
+		if (refused) throw new Error(`${path} refused: ${why}`)
+		const max = Math.min(ceiling, left())
+		if (max < STARTUP_MIN_PAUSE_MS) throw new Error(`${path} failed: ${why}; out of time`)
+		const wait = Math.ceil(jitter(STARTUP_MIN_PAUSE_MS, max))
+		log(`${path} failed: ${why}; again in ${wait}ms`)
+		await new Promise((r) => setTimeout(r, wait))
+	}
+}
+
 // Inference bootstrap: credentials come from Fermi secrets via the box
 // gateway. claude → a dedicated long-lived OAuth token (claude setup-token).
 // antigravity → a Google OAuth token seeded into GEMINI_HOME for headless
@@ -325,7 +375,7 @@ const agyLegacyTokenPath = () => join(agyHome(), 'antigravity-acp', 'acp_token.j
 const inference = { claudeToken: null, cpaKey: null, cpaProc: null, seeded: {}, versions: {}, githubToken: null }
 
 async function bootstrapInference() {
-	const res = await api('/box/inference-auth', {}, 2)
+	const res = await startupCall('/box/inference-auth')
 	if (!res.ok) throw new Error(`inference auth: ${res.error} missing=${res.missing ?? ''}`)
 	inference.versions = { ...(res.versions ?? {}) }
 	// Repo missions receive GITHUB_TOKEN; wire git so clone/push just work.
@@ -2116,9 +2166,10 @@ async function main() {
 				.catch((e) => log('heartbeat failed:', String(e)))
 				.finally(() => { hbInFlight = false })
 		}
-		writebackInferenceAuth().catch((e) => log('auth writeback failed:', String(e)))
+		// Before the bootstrap, a login on disk is an earlier runner's: it could replace a newer one.
+		if (state.phase !== 'start') writebackInferenceAuth().catch((e) => log('auth writeback failed:', String(e)))
 	}, HEARTBEAT_MS)
-	await api('/box/heartbeat', {}, 2)
+	await startupCall('/box/heartbeat')
 	deliverReasons()
 	await bootstrapInference()
 	saveState({ phase: 'poll' })
@@ -2132,6 +2183,8 @@ async function main() {
 	let announced = false
 	let ranTask = false // an interrupt rerun re-polls its own task: that is not a restart
 	let pollFailed = false // a poll of this process got no usable reply
+	let pollAnswered = false // until then the pauses are random: many boxes may be starting (#172)
+	const pollPause = () => new Promise((r) => setTimeout(r, pollAnswered ? POLL_MS : jitter(POLL_MS / 2, POLL_MS * 1.5)))
 	let verified = null // the task this process already verified: its re-poll reuses the nonce
 
 	for (;;) {
@@ -2142,9 +2195,10 @@ async function main() {
 			if (String(e.message) === 'revoked') powerOff()
 			pollFailed = true
 			log('poll failed:', String(e))
-			await new Promise((r) => setTimeout(r, POLL_MS))
+			await pollPause()
 			continue
 		}
+		if (poll.ok !== false) pollAnswered = true // api() returns a 5xx in JSON like an answer
 
 		for (const c of poll.control ?? []) {
 			if (c.type === 'stop') {
@@ -2213,18 +2267,27 @@ async function main() {
 			missionEffort = payload.effort ?? null
 			const followups = pendingFollowups.splice(0)
 			const resumed = poll.resumed === true && !ranTask && !lostReply
+			const handedOver = !ranTask // not an interrupt rerun of the task this process runs
 			ranTask = true
 			// On AMIs whose fermi-runner.service ExecStopPost arms `shutdown -h +2` on
 			// failure, a restarted runner has <2 min before the kernel halts the box.
 			// Fail fast via /box/complete so the slot releases in seconds instead of
-			// wasting 2 min of turns + 10 min of reaper wait.
-			if (resumed) {
+			// wasting 2 min of turns + 10 min of reaper wait. That holds for a new task too,
+			// which the poll has claimed for this runner (#172).
+			if (handedOver) {
 				const remMs = pendingShutdownRemainingMs()
 				if (remMs !== null && remMs < SHUTDOWN_ABORT_MS) {
-					const why = `runner_restarted_shutdown_pending: scheduled poweroff in ${Math.max(0, Math.round(remMs / 1000))}s`
+					const powerOffIn = `scheduled poweroff in ${Math.max(0, Math.round(remMs / 1000))}s`
+					const why = resumed
+						? `runner_restarted_shutdown_pending: ${powerOffIn}`
+						: [
+								lastEnd?.startUp ? `runner_startup_failed_shutdown_pending: the runner failed at start-up; ${powerOffIn}` : `shutdown_pending: ${powerOffIn}`,
+								'task not started',
+								...(lastEnd ? [`earlier end: ${lastEnd.reason}`] : []),
+							].join('; ')
 					log(why)
 					await api('/box/report', { note: why }).catch(() => {})
-					const work = await saveUnpushedWork(payload)
+					const work = resumed ? await saveUnpushedWork(payload) : ''
 					await reportResult({
 						task_id: poll.task.id,
 						status: 'failed',
@@ -2344,7 +2407,7 @@ async function main() {
 			// Nothing to do for 10 minutes → the queue is empty and nobody is
 			// coming; do not sit there billing.
 			if (idlePolls * POLL_MS > 10 * 60_000) powerOff()
-			await new Promise((r) => setTimeout(r, POLL_MS))
+			await pollPause()
 		}
 	}
 }

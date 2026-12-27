@@ -210,6 +210,16 @@ Shutdown is triple-redundant: the runner powers off after its task (or after
 10 idle minutes), user-data schedules a TTL `shutdown -h`, and the worker-side
 reaper terminates anything that outlives its lease, heartbeat, or budget.
 
+Start-up (issue #172): while the gateway does not answer, answers 5xx, or answers with
+something that is not JSON, the first heartbeat and `/box/inference-auth` are repeated for
+`STARTUP_RETRY_MS` (default 2 min) in total. Each pause is a random time of at least
+0.2 s, up to a ceiling that grows from 2 s to 20 s, so that many boxes do not call in
+step; the pauses between polls are random too until the first poll is answered. After
+that time, or at once on a 4xx, the runner exits 1, and the unit schedules a power-off in
+2 minutes and starts the runner again. A task handed to a runner while a power-off is due
+within `SHUTDOWN_ABORT_MS` (default 5 min) is not started, new or resumed: it is reported
+as failed with that reason, and the box powers off.
+
 Restarts (issue #7): if the runner process dies mid-task (observed: kernel
 OOM-kill of `node` on a 2 GiB t3.small during CDK/TypeScript tooling) systemd
 restarts it, and `/box/poll` hands back the task this box already holds with
