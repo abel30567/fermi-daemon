@@ -488,7 +488,7 @@ own_hook() {
 		shift
 		[ $((n -= 1)) -le 0 ] || set -- "$@" "$a"
 	done
-	${NO_TRACE} "$git" "$@" rev-parse --path-format=absolute --git-path hooks/reference-transaction 2>/dev/null
+	${NO_TRACE} "$git" "$@" rev-parse --path-format=absolute --git-path hooks/reference-transaction </dev/null 2>/dev/null
 }
 hooks=${shQuote(join(dir, 'push'))}
 # It runs for every ref of a push, so ours is there only if the repository has one.
@@ -526,7 +526,7 @@ if [ -e "$d/${GUARD_MARK}" ]; then
 	unset "GIT_CONFIG_KEY_$n" "GIT_CONFIG_VALUE_$n"
 	if [ "$n" = 0 ]; then unset GIT_CONFIG_COUNT; else export GIT_CONFIG_COUNT="$n"; fi
 fi
-hook=$(${NO_TRACE} git rev-parse --git-path "hooks/$name" 2>/dev/null)
+hook=$(${NO_TRACE} git rev-parse --git-path "hooks/$name" </dev/null 2>/dev/null)
 if [ ! -x "$hook" ] || [ -e "\${hook%/*}/${GUARD_MARK}" ]; then exit 0; fi
 export PATH=${shQuote(join(dir, 'bin'))}:"$PATH" # git put its own folder first; a push of this hook needs the guard too
 [ "$name" = pre-push ] || exec "$hook" "$@"

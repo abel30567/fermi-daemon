@@ -207,14 +207,20 @@ proof command without a shell: plain words only, split on spaces; anything
 else (or an empty command) is left to the server-side check.
 
 Push guard (issue #169): a push that updates or deletes `main` or `master` on github.com is
-refused; open a pull request. Local folders and `file://` remotes are not affected. It is
-against accidents, not against intent (`--no-verify` gets past it). At start the runner writes
-a hook for every git event to `~/.fermi-git-hooks` and sets `core.hooksPath` to it, in the
-agent's environment (`GIT_CONFIG_COUNT`, which beats a repository's own setting) and in the
-global git config. Each hook then runs the repository's own one. If the folder cannot be
-written, the run goes on without the guard and a `push guard off: ...` note says why. Known
-limit: a tool that installs hooks where `core.hooksPath` points (lefthook) writes into this
-folder, and its `pre-push` then replaces the guard.
+refused; open a pull request. Local folders and `file://` remotes are not affected. At start
+the runner writes a small `git` to `~/.fermi-git/bin` and puts it first on `PATH` for the agent
+and for a `test` proof command; a line in `~/.profile` (and in `~/.bash_profile` or
+`~/.bash_login` if present) does the same for a login shell that resets `PATH`. It hands every
+command to the real git. Only a `push` gets `core.hooksPath`, for that one call: our `pre-push`
+refuses, or runs the repository's own. The runner's own git calls use the real git. If the
+folder cannot be written, the run goes on without the guard and a `push guard off: ...` note
+says why. It is against accidents, not against intent. Not covered:
+
+- a push started by git itself: from a hook of another command (a `pre-commit` that runs a
+  test suite), a `!` alias or `--recurse-submodules=on-demand` (git puts its own folder first
+  on `PATH`); a push from the repository's own `pre-push` is covered
+- an alias for `push` (`alias.p=push`), an absolute path to git, a cleared `PATH`
+- `--no-verify` and `-c core.hooksPath=...`
 
 Shutdown is triple-redundant: the runner powers off after its task (or after
 10 idle minutes), user-data schedules a TTL `shutdown -h`, and the worker-side
