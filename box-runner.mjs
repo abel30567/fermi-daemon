@@ -735,7 +735,7 @@ function runAcp(prompt, spec) {
 		}
 
 		// The last word of an unfinished line can be a part of a secret, which no scrub finds.
-		const unfinishedErr = () => spec.scrub(errLine).replace(/\S+$/, '[cut]')
+		const unfinishedErr = () => spec.scrub(errLine).replace(/(?<!\S)\S+$/, '[cut]') // the lookbehind keeps a long word from taking quadratic time
 
 		const finish = (payload) => {
 			if (settled) return
@@ -914,7 +914,7 @@ function runAcp(prompt, spec) {
 				const end = errLine.lastIndexOf('\n') + 1
 				text = spec.scrub(errLine.slice(0, end))
 				errLine = errLine.slice(end)
-				if (errLine.length > MAX_ERR_BYTES) errLine = appendCapped('', spec.scrub(errLine))
+				if (errLine.length > MAX_ERR_BYTES) errLine = appendCapped('', spec.scrub(errLine), MAX_ERR_BYTES / 2) // half: not again for each chunk
 			}
 			err = appendCapped(err, text)
 			process.stderr.write(text)

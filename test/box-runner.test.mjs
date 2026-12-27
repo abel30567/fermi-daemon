@@ -2476,6 +2476,15 @@ setInterval(() => process.ppid === runner || process.exit(), 100)
       assertNoSecret(r)
     })
 
+  test('a long unfinished stderr line does not hold up the runner', async () => {
+    const start = Date.now()
+    const r = await runGrok({ mode: 'token_blob' })
+    assertFailed(r, /^harness api_error 500: boom/)
+    assert.ok(Date.now() - start < 20_000, `took ${Date.now() - start} ms`) // over a minute with a quadratic pattern
+    const artifact = String(r.calls.find((c) => c.artifact === 'harness-stderr.txt').body)
+    assert.ok(artifact.endsWith('x [cut]'), artifact.slice(-80))
+  })
+
   for (const [payload, env, reason] of [
     [{ model: 'no-such-model' }, {}, 'model no-such-model not applied: the session reports model grok-4.7'],
     [{}, { FAKE_GROK_MODEL: 'grok-4.6' }, 'model grok-4.7 not applied: the session reports model grok-4.6'],

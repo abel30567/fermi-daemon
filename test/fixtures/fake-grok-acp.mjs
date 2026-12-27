@@ -11,6 +11,7 @@
 //   401, 402, 429    session/prompt returns that API error
 //   token_split      session/prompt prints the access and an address in two parts each, then an API error
 //   token_cut        the same, but only the first part of the access, with no newline
+//   token_blob       the same, but one unfinished line: 128 KB without a space, then a word
 //   model_ignored    the session has FAKE_GROK_MODEL, whatever model was asked for
 //   effort_ignored   the session keeps another reasoning_effort
 //   slow             stalls after the tool call until FAKE_STALL_FILE appears
@@ -43,7 +44,7 @@ const API_ERRORS = {
   token_split: { code: -32603, message: 'Internal error', data: { message: 'boom', http_status: 500 } },
   429: { code: -32003, message: 'Rate limited', data: 'API error (status 429 Too Many Requests): slow down' },
 }
-API_ERRORS.token_cut = API_ERRORS.token_split
+API_ERRORS.token_cut = API_ERRORS.token_blob = API_ERRORS.token_split
 
 let openPrompt = null
 let permission = null
@@ -80,7 +81,7 @@ async function handle({ id, method, params }) {
   if (method !== 'session/prompt') return send({ id, error: { code: -32601, message: `unknown ${method}` } })
   if (mode.startsWith('token_')) {
     const parts = [`request failed: bearer ${access.slice(0, 12)}`, `${access.slice(12)} of owner@exam`, 'ple.com\n']
-    for (const part of mode === 'token_cut' ? parts.slice(0, 1) : parts) {
+    for (const part of mode === 'token_blob' ? ['x'.repeat(131072) + ' tail'] : mode === 'token_cut' ? parts.slice(0, 1) : parts) {
       process.stderr.write(part)
       await new Promise((r) => setTimeout(r, 150))
     }
