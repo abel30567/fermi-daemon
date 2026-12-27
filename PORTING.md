@@ -223,8 +223,9 @@ Bake into the AMI:
 - a `fermi` system user (`useradd --system --no-create-home fermi`): the unit
   runs the runner as `fermi` with `NoNewPrivileges`, `PrivateTmp` and
   `ProtectSystem=strict`, writable only under `/var/fermi` (`work/` = WORKDIR,
-  `home/` = HOME, `cli-proxy-api/` = CPA_DIR, `grok-build/` = the Grok Build CLI). Install what the agent needs
-  system-wide, not under `/root` (e.g. Playwright browsers via
+  `home/` = HOME, `cli-proxy-api/` = CPA_DIR, `grok-build/` = the Grok
+  Build CLI). Install what the agent needs system-wide, not under `/root` (e.g.
+  Playwright browsers via
   `PLAYWRIGHT_BROWSERS_PATH`); the agent cannot `sudo` or `apt install`.
 
 The runner execs git with argument arrays, refuses a task whose `branch` is not
