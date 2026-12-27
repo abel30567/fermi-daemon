@@ -523,6 +523,32 @@ describe('antigravity headless ACP route', () => {
     assert.match(r.completes[0].result, /^harness api_error 401: .*OAuth sign-in required/)
   })
 
+  for (const mode of ['oauth_stdout', 'sign_in_error', 'auth_required']) {
+    test(`ISSUE-168: a sign-in prompt of the CLI ends the run with the 401 (${mode})`, async () => {
+      const r = await runAgyBox({ mode })
+      assert.equal(r.completes[0].status, 'failed', r.out)
+      assert.match(r.completes[0].result, /^harness api_error 401: API Error: 401 Antigravity OAuth sign-in required \(AGY_ACP_TOKEN expired or invalid\)/)
+    })
+  }
+
+  test('ISSUE-168: the OAuth address in tool output and message text does not end the run', async () => {
+    const r = await runAgyBox({ mode: 'oauth_quoted' })
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'quoted ok', inference_cost_usd: 0 }], r.out)
+  })
+
+  // Measured on main: each of these errors keeps its own reason when it quotes the sign-in's words.
+  for (const [error, reason] of [
+    [{ code: -32000, message: 'RESOURCE_EXHAUSTED: 429 quota exceeded', data: 'or run `agy acp --login`' }, /^harness api_error 429: RESOURCE_EXHAUSTED/],
+    [{ code: -32603, message: '503 UNAVAILABLE', data: 'or run `agy acp --login`' }, /^harness api_error 503: 503 UNAVAILABLE/],
+    [{ code: -32000, message: 'Tool failed: run `agy acp --login`' }, /^harness unknown_error: Tool failed/],
+    [{ code: -32000, message: 'Authentication required by MCP server "github"' }, /^harness api_error auth: Authentication required by MCP/],
+  ])
+    test(`ISSUE-168: an error that only quotes the sign-in keeps its reason (${error.message})`, async () => {
+      const r = await runAgyBox({ mode: 'sign_in_quoted', env: { FAKE_RPC_ERROR: JSON.stringify(error) } })
+      assert.equal(r.completes[0].status, 'failed', r.out)
+      assert.match(r.completes[0].result, reason)
+    })
+
   test('RESOURCE_EXHAUSTED / 429 RPC error maps to harness api_error 429', async () => {
     const r = await runAgyBox({ mode: '429' })
     assert.equal(r.code, 0, r.out)
@@ -783,6 +809,164 @@ describe('box-runner restart resilience', () => {
     const spawns = readFileSync(join(home, 'once.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.ok(spawns[0].argv.includes('--resume'), spawns[0].argv)
     assert.ok(spawns[0].argv.includes('sess-abc12345'), spawns[0].argv)
+  })
+})
+
+describe('ISSUE-172: start-up outlasts a short gateway outage, no work while a power-off is near', () => {
+  const NO_LIMIT = { SYSTEMD_SHUTDOWN_FILE: '/nonexistent/scheduled' }
+  const env = { ...NO_LIMIT, STARTUP_RETRY_MS: '20000', STARTUP_PAUSE_MS: '40', STARTUP_MAX_PAUSE_MS: '160' }
+  const CALLS = ['/box/heartbeat', '/box/inference-auth']
+  const answer = (status, body) => (res) => {
+    res.statusCode = status
+    res.end(body)
+    return true
+  }
+  const JSON_500 = answer(500, '{"ok":false,"error":"database overloaded"}')
+  const TEXT_500 = answer(500, 'Internal Server Error')
+  // The first `n` calls to one of `paths` get `reply`, the others the normal answer.
+  const away = (paths, reply, n = Infinity) => (url, res) => paths.includes(url) && n-- > 0 && reply(res)
+  const count = (r, path) => r.calls.filter((c) => c.path === path).length
+  const waits = (r) => [...r.out.matchAll(/ failed: .*; again in (\d+)ms/g)].map((m) => Number(m[1]))
+  const powerOffIn = (ms, file = join(mkdtempSync(join(tmpdir(), 'i172-')), 'scheduled')) => {
+    writeFileSync(file, `USEC=${(Date.now() + ms) * 1000}\nMODE=poweroff\n`)
+    return file
+  }
+  // A stand-in for `shutdown` that notes its arguments; the real one is never on the PATH first.
+  const fakeShutdown = () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i172-')))
+    writeFileSync(join(dir, 'shutdown'), `#!/bin/sh\necho "$@" >> "${dir}/args"\n`)
+    chmodSync(join(dir, 'shutdown'), 0o755)
+    const args = () => (existsSync(join(dir, 'args')) ? readFileSync(join(dir, 'args'), 'utf8') : '')
+    return { env: { PATH: `${dir}:${process.env.PATH}`, RUNNER_SELF_SHUTDOWN: '1' }, args }
+  }
+
+  for (const path of CALLS) {
+    for (const [what, reply, n, extra] of [
+      ['a 500 in JSON', JSON_500, 6],
+      ['a 500 in plain text', TEXT_500, 6],
+      ['no answer in time', () => true, 4, { API_TIMEOUT_MS: '300' }],
+    ])
+      test(`${path}: ${what}, ${n} times: the same runner goes on and runs the task`, async () => {
+        const r = await runBox({ env: { ...env, ...extra }, gateway: away([path], reply, n) })
+        assert.equal(r.code, 0, r.out)
+        assert.equal(waits(r).length, n, r.out)
+        assert.equal(r.out.match(/box-runner up/g).length, 1)
+        assert.deepEqual(r.completes.map((c) => c.status), ['done'])
+      })
+
+    for (const [status, body] of [[401, '{"ok":false,"error":"unauthorized"}'], [401, 'Unauthorized'], [403, '{"ok":false,"error":"forbidden"}'], [403, 'Forbidden']])
+      test(`${path}: ${status} ${body} ends start-up after one request`, async () => {
+        const r = await runBox({ env, gateway: away([path], answer(status, body)) })
+        assert.equal(r.code, 1, r.out)
+        assert.equal(count(r, path), 1, r.out)
+        assert.equal(count(r, '/box/poll'), 0)
+      })
+  }
+
+  test('the waits grow up to the ceiling, are random, and stay within their bounds', async () => {
+    const runs = [await runBox({ env, gateway: away(CALLS.slice(0, 1), JSON_500, 10) }), await runBox({ env, gateway: away(CALLS.slice(0, 1), JSON_500, 10) })]
+    for (const r of runs) {
+      const w = waits(r)
+      assert.equal(w.length, 10, r.out)
+      w.forEach((ms, i) => assert.ok(ms >= 4 && ms <= Math.min(40 * 2 ** i, 160), `wait ${i + 1}: ${ms}ms`))
+      assert.ok(Math.max(...w) > 40, `the waits grow: ${w}`)
+    }
+    assert.notDeepEqual(waits(runs[0]), waits(runs[1]))
+  })
+
+  test('jitter() reaches from the minimum to the ceiling', () => {
+    const src = readFileSync(join(ROOT, 'box-runner.mjs'), 'utf8').match(/^function jitter\([^]*?\n\}$/m)
+    const jitter = new Function(`${src[0]}\nreturn jitter`)()
+    assert.deepEqual([0, 0.5, 1].map((x) => jitter(200, 2000, () => x)), [200, 1100, 2000])
+  })
+
+  test('an outage longer than the deadline: exit 1 after the configured time, one deadline for both calls', async () => {
+    const at = []
+    // The heartbeat is answered after about half the time, the second call never.
+    const gateway = (url, res) => {
+      if (!CALLS.includes(url)) return false
+      at.push([url, Date.now()])
+      return url === CALLS[0] && Date.now() - at[0][1] > 1500 ? false : TEXT_500(res)
+    }
+    const r = await runBox({ env: { ...env, STARTUP_RETRY_MS: '3000' }, gateway })
+    assert.equal(r.code, 1, r.out)
+    assert.match(r.out, /fatal: .*\/box\/inference-auth failed: http 500.*; out of time/)
+    const took = at.at(-1)[1] - at[0][1]
+    assert.ok(at.some(([url]) => url === CALLS[1]) && took > 2500 && took < 3500, `${took}ms\n${r.out}`)
+    assert.equal(count(r, '/box/poll'), 0)
+  })
+
+  test('the pauses between polls are random until the first one is answered', async () => {
+    const at = []
+    const task = JSON.stringify({ task: { id: 't1', payload: JSON.stringify({ prompt: 'do it', proof_contract: 'free text' }) } })
+    const gateway = (url, res, polls) => url === '/box/poll' && (at.push(Date.now()), polls < 30 ? (polls % 2 ? JSON_500 : TEXT_500)(res) : answer(200, task)(res))
+    const r = await runBox({ env: { ...env, POLL_MS: '100' }, gateway })
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'], r.out)
+    const gaps = at.slice(1).map((t, i) => t - at[i])
+    assert.equal(gaps.length, 30)
+    assert.ok(Math.min(...gaps) >= 49 && Math.min(...gaps) < 95, `some pause is shorter than POLL_MS: ${gaps}`)
+  })
+
+  test('a login an earlier runner left on disk is not written back during a start-up outage', async () => {
+    const setup = (work) => {
+      const dir = join(work, '..', '.fermi-agy', 'antigravity-acp')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'antigravity-oauth-token'), '{"token":"an old login"}')
+    }
+    const r = await runBox({ setup, env: { ...env, ROUTE: 'antigravity', AGY_BIN: '/nonexistent/agy', HEARTBEAT_MS: '30', STARTUP_RETRY_MS: '1000' }, gateway: away([CALLS[1]], JSON_500) })
+    assert.equal(r.code, 1, r.out)
+    assert.ok(count(r, CALLS[0]) > 3, 'the heartbeat timer ran')
+    assert.equal(count(r, '/box/inference-auth/update'), 0)
+  })
+
+  test("an outage at start-up does not use up the final report's time", async () => {
+    const at = []
+    const gateway = (url, res) => {
+      if (url === CALLS[0] && !at.length) at.push(Date.now())
+      if (url === CALLS[0]) return Date.now() - at[0] < 2500 && TEXT_500(res)
+      return url === '/box/complete' && (at.push(Date.now()), TEXT_500(res))
+    }
+    const r = await runBox({ env: { ...env, REPORT_RETRY_MS: '2000', REPORT_PAUSE_MS: '20' }, gateway })
+    assert.equal(r.code, 0, r.out)
+    assert.ok(at[1] - at[0] >= 2500, 'the outage was longer than REPORT_RETRY_MS')
+    assert.ok(at.at(-1) - at[1] > 1500, `reported for ${at.at(-1) - at[1]}ms`)
+  })
+
+  test('new task, power-off near: no harness, failed at once with the true reason, and the box powers off', async () => {
+    const off = fakeShutdown()
+    const r = await runBox({ env: { ...env, ...off.env, SYSTEMD_SHUTDOWN_FILE: powerOffIn(100_000) } })
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.spawns.length, 0, r.out)
+    assert.equal(r.completes.length, 1)
+    assert.equal(r.completes[0].status, 'failed')
+    // No earlier runner here: none is blamed.
+    assert.match(r.completes[0].result, /^shutdown_pending: scheduled poweroff in \d+s; task not started$/)
+    assert.equal(off.args(), '-h now\n')
+  })
+
+  test('new task, power-off hours away: runs as before', async () => {
+    const r = await runBox({ env: { ...env, SYSTEMD_SHUTDOWN_FILE: powerOffIn(3 * 3600_000) } })
+    assert.equal(r.spawns.length, 1, r.out)
+    assert.deepEqual(r.completes.map((c) => c.status), ['done'])
+  })
+
+  test('the whole chain: start-up fails, power-off armed, the next runner refuses the new task', async () => {
+    const off = fakeShutdown()
+    const first = await runBox({ env: { ...env, ...off.env, STARTUP_RETRY_MS: '600' }, gateway: away(CALLS, JSON_500) })
+    assert.equal(first.code, 1, first.out)
+    assert.equal(first.completes.length + count(first, '/box/poll'), 0)
+    assert.equal(off.args(), '')
+    // What ExecStopPost does after a failed exit: shutdown -h +2.
+    const second = await runBox({ home: first.home, env: { ...env, ...off.env, SYSTEMD_SHUTDOWN_FILE: powerOffIn(120_000) } })
+    assert.equal(second.code, 0, second.out)
+    assert.equal(second.spawns.length, 0, second.out)
+    assert.equal(second.completes.length, 1)
+    const { status, result } = second.completes[0]
+    assert.equal(status, 'failed')
+    assert.match(result, /^runner_startup_failed_shutdown_pending: the runner failed at start-up; scheduled poweroff in \d+s; task not started; earlier end: path=runner-error; exit=1; .*; during=start; error=Error at box-runner\.mjs:\d+/)
+    assert.ok(result.length <= 500, `${result.length} characters`)
+    assert.doesNotMatch(result, /box time limit/)
+    assert.equal(off.args(), '-h now\n')
   })
 })
 
@@ -1182,7 +1366,7 @@ describe('ISSUE-152: a failed run saves its unpushed work', () => {
       power = Date.now() + 33_000
       writeFileSync(f, `USEC=${power * 1000}\nMODE=poweroff\n`)
     }
-    const r = await runBox({ mode: 'slow', payload, setup, env: { SYSTEMD_SHUTDOWN_FILE: f, LIMIT_LEAD_MS: '30000' } })
+    const r = await runBox({ mode: 'slow', payload, setup, env: { SYSTEMD_SHUTDOWN_FILE: f, LIMIT_LEAD_MS: '30000', SHUTDOWN_ABORT_MS: '0' } })
     assert.equal(r.code, 0, r.out)
     assert.ok(Date.now() < power, 'done before the limit')
     assertThreeKinds(r, o)
@@ -1366,7 +1550,7 @@ await import(${JSON.stringify(join(ROOT, 'box-runner.mjs'))})
   const armed = (inMs, lead) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'i152-')))
     writeFileSync(join(dir, 'next'), `USEC=${(Date.now() + inMs) * 1000}\nMODE=poweroff\n`)
-    return { dir, env: { SYSTEMD_SHUTDOWN_FILE: join(dir, 'scheduled'), LIMIT_LEAD_MS: String(lead) } }
+    return { dir, env: { SYSTEMD_SHUTDOWN_FILE: join(dir, 'scheduled'), LIMIT_LEAD_MS: String(lead), SHUTDOWN_ABORT_MS: '0' } }
   }
 
   test('F7: the proof command of a successful run is not cut short by a scheduled power-off', async () => {
@@ -2504,7 +2688,7 @@ describe('ISSUE-163: the final report outlasts a gateway that is away', () => {
       const agent = what.startsWith('agent')
       const r = await run({
         ...(agent && { created_at: limit - 100_000 }),
-        env: { ...env, ...(agent ? { TTL_SECONDS: '100' } : { SYSTEMD_SHUTDOWN_FILE: scheduled }) },
+        env: { ...env, ...(agent ? { TTL_SECONDS: '100' } : { SYSTEMD_SHUTDOWN_FILE: scheduled, SHUTDOWN_ABORT_MS: '0' }) },
         gateway: script('/box/complete', AWAY),
       })
       const at = r.at('/box/complete')
