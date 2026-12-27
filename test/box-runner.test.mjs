@@ -2472,7 +2472,7 @@ describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
     ['a stub that execs the git it captured', (f, git, log) => script(f, `echo x >> '${log}'; [ "$(wc -l < '${log}')" -lt 20 ] || exit 99; exec '${git}' "$@"`), true],
     ['a stub that calls the git it captured', (f, git, log) => script(f, `echo x >> '${log}'; [ "$(wc -l < '${log}')" -lt 20 ] || exit 99; '${git}' "$@"`), true],
     ['a symlink to the wrapper', (f, git) => (mkdirSync(dirname(f)), symlinkSync(git, f))],
-    ['a copy of the wrapper', (f, git) => script(f, readFileSync(git, 'utf8').replace(/^#!\/bin\/sh\n/, ''))],
+    ['a copy of the wrapper', (f, git) => (mkdirSync(dirname(f)), writeFileSync(f, readFileSync(git), { mode: 0o755 }))],
     ['a wrapper that runs the next git on PATH', (f) => script(f, `exec "$(bash -c 'type -aP git' | grep -vxF '${f}' | head -n 1)" "$@"`)],
   ])
     test(`${name}, first on PATH: git returns after one round, and a push to main is refused`, async () => {
@@ -2527,6 +2527,12 @@ describe('ISSUE-169: a box refuses pushes to main and master on GitHub', () => {
 
   test('without a git on PATH the run goes on without the guard and a note says why', async () => {
     const PATH = tmp()
+    // Everything else stays: the runner needs the tools of its sandbox.
+    for (const d of new Set(process.env.PATH.split(':').filter((d) => existsSync(d)).reverse()))
+      for (const f of readdirSync(d).filter((f) => f !== 'git')) {
+        rmSync(join(PATH, f), { force: true })
+        symlinkSync(join(d, f), join(PATH, f))
+      }
     const r = await box('', { env: { PATH } })
     assert.equal(r.completes[0]?.status, 'done', r.out)
     assert.equal(r.notes.filter((n) => n === 'push guard off: no git on PATH').length, 1, r.out)

@@ -211,14 +211,23 @@ refused; open a pull request. Local folders and `file://` remotes are not affect
 the runner writes a small `git` to `~/.fermi-git/bin` and puts it first on `PATH` for the agent
 and for a `test` proof command; a line in `~/.profile` (and in `~/.bash_profile` or
 `~/.bash_login` if present) does the same for a login shell that resets `PATH`. It hands every
-command to the real git. Only a `push` gets `core.hooksPath`, for that one call: our `pre-push`
-refuses, or runs the repository's own. The runner's own git calls use the real git. If the
-folder cannot be written, the run goes on without the guard and a `push guard off: ...` note
-says why. It is against accidents, not against intent. Not covered:
+command to the real git, whose absolute path the runner looks up once at start and writes into
+it; it never searches `PATH`. Only a `push` gets `core.hooksPath`, for that one call: our
+`pre-push` refuses, or runs the repository's own. The runner's own git calls use the real git. If
+there is no git (or no `/bin/bash`) at start, or the folder cannot be written, the run goes on
+without the guard and a `push guard off: ...` note says why.
+
+Git, hooks and aliases see the caller's environment, also names such as `x.y`. What remains comes
+from bash itself: `_`, `SHLVL`, `PWD`, `OLDPWD`; exported variables whose names bash uses for
+itself (`IFS`, `PS1`, `PPID`, `RANDOM`, `SHELLOPTS`, `BASH_VERSION` and the like) are reset or
+dropped; and an `LC_ALL` that names a missing locale adds a bash warning on stderr.
+
+The guard is against accidents, not against intent. Not covered:
 
 - a push started by git itself, which puts its own folder first on `PATH`: from a hook of
-  another command (a `pre-commit` that runs a test suite), `rebase --exec` or a `!` alias; a
-  push from the repository's own `pre-push` and one into a submodule are covered
+  another command (a `pre-commit` that runs a test suite), `rebase --exec`, a `!` alias,
+  `git subtree push` or `git submodule foreach 'git push ...'`; a push from the repository's own
+  `pre-push` and one into a submodule are covered
 - an alias for `push` (`alias.p=push`), an absolute path to git, a cleared `PATH`
 - `--no-verify` and `-c core.hooksPath=...`
 
