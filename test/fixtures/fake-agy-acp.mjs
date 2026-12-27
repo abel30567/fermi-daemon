@@ -3,7 +3,11 @@
 // $FAKE_DIR/acp.log. Modes via FAKE_ACP:
 //   success       full handshake, permission round-trip, tool_call, message chunk, end_turn
 //   async_sub     spawns invoke_subagent, returns end_turn while waiting, then wakes via session/update with RESULT:
-//   oauth_url     prints a Google OAuth URL line during authenticate and waits
+//   oauth_url     prints a Google OAuth URL line on stderr during authenticate and waits
+//   oauth_stdout  the same on stdout, in the words of `antigravity acp --login` 1.5.14
+//   sign_in_error answers authenticate with the RPC error of 1.5.14 without a valid login
+//   auth_required answers session/new with the RPC error of 1.5.14 without a valid login
+//   oauth_quoted  success, with the OAuth URL in the tool call, its output and the message text
 //   429           returns a JSON-RPC RESOURCE_EXHAUSTED / 429 error on session/prompt
 //   slow          emits tool_call, stalls until FAKE_STALL_FILE appears, then finishes
 //   crash         writes to stderr and exits 3
@@ -40,6 +44,7 @@ if (mode === 'crash') {
   process.exit(3)
 }
 
+const OAUTH_URL = 'https://accounts.google.com/o/oauth2/auth?client_id=test'
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n')
 const geminiHome = process.env.GEMINI_HOME ?? ''
 const tokenPath = join(geminiHome, 'antigravity-acp', 'antigravity-oauth-token')
@@ -97,12 +102,21 @@ async function handle(msg) {
   if (msg.method === 'authenticate') {
     if (mode === 'oauth_url') {
       flushRecord()
-      process.stderr.write('Please sign in at https://accounts.google.com/o/oauth2/auth?client_id=test\n')
+      process.stderr.write(`Please sign in at ${OAUTH_URL}\n`)
       return
+    }
+    if (mode === 'oauth_stdout') {
+      process.stdout.write(`Open this link in a browser to log in with Google:\n\n  ${OAUTH_URL}\n\n`)
+      return
+    }
+    if (mode === 'sign_in_error') {
+      const message = "No browser is available here (this is a remote (SSH) session, so the browser's sign-in redirect can't reach this machine). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key."
+      return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message } })
     }
     return send({ jsonrpc: '2.0', id: msg.id, result: {} })
   }
   if (msg.method === 'session/new') {
+    if (mode === 'auth_required') return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })
     return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-fake-1', configOptions: configOptions() } })
   }
   if (msg.method === 'session/set_mode') {
@@ -125,6 +139,13 @@ async function handle(msg) {
         id: msg.id,
         error: { code: -32000, message: 'RESOURCE_EXHAUSTED: 429 quota exceeded' },
       })
+    }
+    if (mode === 'oauth_quoted') {
+      const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-fake-1', update: u } })
+      update({ sessionUpdate: 'tool_call', toolCallId: 'c1', title: `grep ${OAUTH_URL}`, kind: 'execute' })
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: OAUTH_URL } }] })
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `The file has ${OAUTH_URL.replace('/auth?', '/v2/auth?')}\nRESULT: quoted ok` } })
+      return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
     }
     if (mode === 'async_sub') {
       send({

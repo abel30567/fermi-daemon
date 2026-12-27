@@ -523,6 +523,19 @@ describe('antigravity headless ACP route', () => {
     assert.match(r.completes[0].result, /^harness api_error 401: .*OAuth sign-in required/)
   })
 
+  for (const mode of ['oauth_stdout', 'sign_in_error', 'auth_required']) {
+    test(`ISSUE-168: a sign-in prompt of the CLI ends the run with the 401 (${mode})`, async () => {
+      const r = await runAgyBox({ mode })
+      assert.equal(r.completes[0].status, 'failed', r.out)
+      assert.match(r.completes[0].result, /^harness api_error 401: API Error: 401 Antigravity OAuth sign-in required \(AGY_ACP_TOKEN expired or invalid\)/)
+    })
+  }
+
+  test('ISSUE-168: the OAuth address in tool output and message text does not end the run', async () => {
+    const r = await runAgyBox({ mode: 'oauth_quoted' })
+    assert.deepEqual(r.completes, [{ task_id: 't1', status: 'done', result: 'quoted ok', inference_cost_usd: 0 }], r.out)
+  })
+
   test('RESOURCE_EXHAUSTED / 429 RPC error maps to harness api_error 429', async () => {
     const r = await runAgyBox({ mode: '429' })
     assert.equal(r.code, 0, r.out)
